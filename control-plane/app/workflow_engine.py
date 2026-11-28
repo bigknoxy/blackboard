@@ -1004,6 +1004,9 @@ class WorkflowEngine:
         run.context = context
         run.status = "FAILED"
         run.current_nodes = []
+        await self._sync_dispatch_record(
+            session, run, final_outcome="FAILED", completed=True
+        )
         session.add(
             BlackboardEntryModel(
                 workflow_id=workflow.id,
@@ -1165,6 +1168,7 @@ class WorkflowEngine:
         }
         run.context = parent_context
         await session.commit()
+        await self._sync_dispatch_record(session, run)
         try:
             await self._publish_event(
                 {
@@ -1618,6 +1622,7 @@ class WorkflowEngine:
             )
         )
         await session.flush()
+        await self._sync_dispatch_record(session, run)
         await self.advance_from_node(
             session, workflow, run, node_id, branch_outcome=verdict
         )
@@ -1685,9 +1690,91 @@ class WorkflowEngine:
             )
         )
         await session.flush()
+        await self._sync_dispatch_record(session, run)
         await self.advance_from_node(
             session, workflow, run, node_id, branch_outcome=verdict
         )
+
+    async def _sync_dispatch_record(
+        self,
+        session: AsyncSession,
+        run: WorkflowRunModel,
+        *,
+        final_outcome: Optional[str] = None,
+        completed: bool = False,
+        increment_rework: bool = False,
+    ) -> None:
+        """Persist or update the append-only DispatchRecordModel for Master Dispatch runs."""
+        from app.models import DispatchRecordModel
+
+        ctx = dict(run.context or {})
+        is_master = run.workflow_id == "master_dispatch_pipeline"
+        parent_run_id = ctx.get("parent_run_id")
+        target_lookup_run_id = str(run.id) if is_master else (str(parent_run_id) if parent_run_id else None)
+        if not target_lookup_run_id:
+            return
+
+        try:
+            stmt = (
+                select(DispatchRecordModel)
+                .where(DispatchRecordModel.run_id == target_lookup_run_id)
+                .order_by(DispatchRecordModel.created_at.desc())
+                .limit(1)
+            )
+            record = (await session.execute(stmt)).scalars().first()
+            if record is None:
+                if not is_master:
+                    return
+                record = DispatchRecordModel(
+                    run_id=str(run.id),
+                    goal=str(ctx.get("goal") or ctx.get("initial_prompt") or ""),
+                )
+                session.add(record)
+
+            if is_master:
+                decision = ctx.get("dispatch_decision") or {}
+                if decision:
+                    record.decision_status = str(decision.get("status") or record.decision_status)
+                    record.decision_provider = decision.get("provider") or record.decision_provider
+                    if decision.get("confidence") is not None:
+                        record.decision_confidence = float(decision["confidence"])
+                    if decision.get("latency_ms") is not None:
+                        record.decision_latency_ms = float(decision["latency_ms"])
+                    if decision.get("workflow_id"):
+                        record.matched_workflow_id = str(decision["workflow_id"])
+                if ctx.get("target_workflow_id"):
+                    record.matched_workflow_id = str(ctx["target_workflow_id"])
+                preflight = ctx.get("dispatch_preflight") or {}
+                if preflight:
+                    record.missing_tools = list(preflight.get("missing_tools") or [])
+                    record.rbac_gaps = list(preflight.get("rbac_gaps") or [])
+                if ctx.get("clarification_history"):
+                    record.clarification_qa = list(ctx["clarification_history"])
+                if ctx.get("child_run_id"):
+                    child_wf = str(ctx.get("child_workflow_id") or "")
+                    child_rid = str(ctx["child_run_id"])
+                    if child_wf in ("tool_builder_pipeline", "meta_workflow_architect"):
+                        builds = list(record.child_build_runs or [])
+                        if not any(b.get("run_id") == child_rid for b in builds):
+                            builds.append({"workflow_id": child_wf, "run_id": child_rid})
+                            record.child_build_runs = builds
+                    else:
+                        record.target_run_id = child_rid
+
+            if increment_rework:
+                record.rework_count = int(record.rework_count or 0) + 1
+
+            if final_outcome:
+                if final_outcome == "COMPLETED" and int(record.rework_count or 0) >= 2:
+                    record.final_outcome = "REWORK_HEAVY"
+                else:
+                    record.final_outcome = final_outcome
+            if completed:
+                record.completed_at = datetime.now(timezone.utc)
+
+            await session.flush()
+        except Exception as exc:
+            logger.warning("Failed to sync dispatch record for run %s: %s", run.id, exc)
 
     async def _activate_tool_registration(
         self,
@@ -1955,6 +2042,8 @@ class WorkflowEngine:
                     await session.commit()
                     return
 
+            if verdict.upper() == "REWORK":
+                await self._sync_dispatch_record(session, run, increment_rework=True)
             await self.advance_from_node(
                 session,
                 workflow,
@@ -2143,6 +2232,9 @@ class WorkflowEngine:
         run.completed_nodes = completed
         run.current_nodes = []
         run.status = "COMPLETED"
+        await self._sync_dispatch_record(
+            session, run, final_outcome="COMPLETED", completed=True
+        )
 
         ctx = run.context or {}
         origin_channel = ctx.get("origin_channel")

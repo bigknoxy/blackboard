@@ -4,7 +4,7 @@ import html
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy import bindparam, delete, select
@@ -223,7 +223,15 @@ class MemoryDreamingWorker:
         session: AsyncSession,
         agent_id: Optional[str] = None,
         dry_run: bool = False,
+        include_dispatch_analysis: bool = True,
+        since_hours: int = 24,
     ) -> Dict[str, Any]:
+        dispatch_report: Optional[Dict[str, Any]] = None
+        if include_dispatch_analysis:
+            dispatch_report = await self.dream_dispatch_improvements(
+                session, dry_run=dry_run, since_hours=since_hours
+            )
+
         if agent_id is None:
             result = await session.execute(select(AgentModel.id).order_by(AgentModel.id))
             agent_ids = list(result.scalars().all())
@@ -231,16 +239,168 @@ class MemoryDreamingWorker:
                 await self._run_for_agent(session, target_agent_id, dry_run=dry_run)
                 for target_agent_id in agent_ids
             ]
-            return {
+            payload: Dict[str, Any] = {
                 "agent_id": None,
                 "dry_run": dry_run,
                 "agents": reports,
                 "summary": self._summarize(reports),
             }
+            if dispatch_report is not None:
+                payload["dispatch_analysis"] = dispatch_report
+            return payload
 
         report = await self._run_for_agent(session, agent_id, dry_run=dry_run)
         report["summary"] = self._summarize([report])
+        if dispatch_report is not None:
+            report["dispatch_analysis"] = dispatch_report
         return report
+
+    async def dream_dispatch_improvements(
+        self,
+        session: AsyncSession,
+        *,
+        dry_run: bool = False,
+        since_hours: int = 24,
+    ) -> Dict[str, Any]:
+        """Copy-on-write overnight analysis of append-only dispatch_records.
+
+        Never mutates live workflows, tools, or agent RBAC in place. Instead emits
+        structured improvement proposals for missing tools, NO_MATCH workflow gaps,
+        and high-rework / high-clarification workflows.
+        """
+        from app.models import DispatchRecordModel
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(since_hours)))
+        stmt = (
+            select(DispatchRecordModel)
+            .where(DispatchRecordModel.created_at >= cutoff)
+            .order_by(DispatchRecordModel.created_at.desc())
+        )
+        records = list((await session.execute(stmt)).scalars().all())
+
+        tool_gap_counts: Dict[str, int] = {}
+        tool_gap_goals: Dict[str, List[str]] = {}
+        no_match_goals: List[str] = []
+        rework_by_wf: Dict[str, Dict[str, Any]] = {}
+        clarification_by_wf: Dict[str, int] = {}
+
+        for rec in records:
+            for tid in (rec.missing_tools or []):
+                tool_gap_counts[tid] = tool_gap_counts.get(tid, 0) + 1
+                tool_gap_goals.setdefault(tid, []).append(rec.goal)
+            if (rec.decision_status or "").upper() == "NO_MATCH":
+                no_match_goals.append(rec.goal)
+            wf_id = rec.matched_workflow_id or "unmatched"
+            if int(rec.rework_count or 0) >= 2 or rec.final_outcome == "REWORK_HEAVY":
+                entry = rework_by_wf.setdefault(
+                    wf_id, {"runs": 0, "total_reworks": 0, "sample_goals": []}
+                )
+                entry["runs"] += 1
+                entry["total_reworks"] += int(rec.rework_count or 0)
+                if len(entry["sample_goals"]) < 3:
+                    entry["sample_goals"].append(rec.goal)
+            if rec.clarification_qa:
+                clarification_by_wf[wf_id] = clarification_by_wf.get(wf_id, 0) + 1
+
+        proposals: List[Dict[str, Any]] = []
+
+        for tool_id, count in sorted(
+            tool_gap_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        ):
+            proposals.append(
+                {
+                    "proposal_type": "tool_gap",
+                    "target_id": tool_id,
+                    "occurrences": count,
+                    "recommendation": (
+                        f"Build and register MCP tool '{tool_id}' via tool_builder_pipeline "
+                        f"(requested across {count} dispatch record(s))."
+                    ),
+                    "sample_goals": tool_gap_goals.get(tool_id, [])[:3],
+                }
+            )
+
+        if no_match_goals:
+            proposals.append(
+                {
+                    "proposal_type": "workflow_gap",
+                    "target_id": "new_workflow_candidate",
+                    "occurrences": len(no_match_goals),
+                    "recommendation": (
+                        f"{len(no_match_goals)} goal(s) had NO_MATCH in the Workflow Registry. "
+                        "Synthesize a dedicated workflow via meta_workflow_architect or broaden "
+                        "existing workflow capability_tags."
+                    ),
+                    "sample_goals": no_match_goals[:5],
+                }
+            )
+
+        for wf_id, stats in sorted(rework_by_wf.items()):
+            proposals.append(
+                {
+                    "proposal_type": "workflow_optimization",
+                    "target_id": wf_id,
+                    "occurrences": stats["runs"],
+                    "total_reworks": stats["total_reworks"],
+                    "recommendation": (
+                        f"Workflow '{wf_id}' hit high rework ({stats['total_reworks']} reworks "
+                        f"across {stats['runs']} run(s)). Evaluate sharper prompt templates or "
+                        "capability contracts in AutonomousOptimizer shadow sandbox."
+                    ),
+                    "sample_goals": stats["sample_goals"],
+                }
+            )
+
+        for wf_id, clar_count in sorted(clarification_by_wf.items()):
+            if clar_count >= 2:
+                proposals.append(
+                    {
+                        "proposal_type": "clarification_reduction",
+                        "target_id": wf_id,
+                        "occurrences": clar_count,
+                        "recommendation": (
+                            f"Workflow '{wf_id}' triggered operator clarification {clar_count} times. "
+                            "Refine workflow description, input_contract defaults, or capability_tags."
+                        ),
+                    }
+                )
+
+        persisted_entry_id: Optional[str] = None
+        if not dry_run and proposals:
+            summary_lines = [
+                f"Overnight Dream Dispatch Analysis ({len(records)} records, {len(proposals)} proposal(s)):"
+            ]
+            for idx, prop in enumerate(proposals, start=1):
+                summary_lines.append(
+                    f"{idx}. [{prop['proposal_type']}] {prop['target_id']}: {prop['recommendation']}"
+                )
+            entry = BlackboardEntryModel(
+                workflow_id="master_dispatch_pipeline",
+                task_id="overnight-dream",
+                agent_id="dreaming-worker",
+                entry_type="dream_proposal",
+                content="\n".join(summary_lines),
+                metadata_={
+                    "records_analyzed": len(records),
+                    "since_hours": since_hours,
+                    "proposals": proposals,
+                    "copy_on_write": True,
+                },
+            )
+            session.add(entry)
+            await session.commit()
+            await session.refresh(entry)
+            persisted_entry_id = str(entry.id)
+
+        return {
+            "dry_run": dry_run,
+            "since_hours": since_hours,
+            "records_analyzed": len(records),
+            "proposal_count": len(proposals),
+            "proposals": proposals,
+            "persisted_entry_id": persisted_entry_id,
+            "copy_on_write": True,
+        }
 
     async def _run_for_agent(
         self, session: AsyncSession, agent_id: str, dry_run: bool
