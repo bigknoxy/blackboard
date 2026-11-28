@@ -48,12 +48,55 @@ WORKFLOW_CONTRACT_FIELDS = (
     "output_contract",
 )
 
+MAX_WORKFLOW_DISPATCH_DEPTH = 1
+MAX_CLARIFICATION_QUESTIONS = 3
+MAX_CLARIFICATION_ROUNDS = 1
+
+
+class WorkflowDispatchError(RuntimeError):
+    """Base error for deterministic workflow dispatch failures."""
+
+    code = "WORKFLOW_DISPATCH_ERROR"
+
+
+class WorkflowDispatchDepthExceeded(WorkflowDispatchError):
+    """Raised when a workflow attempts to dispatch beyond the hard depth limit."""
+
+    code = "WORKFLOW_DISPATCH_DEPTH_EXCEEDED"
+
+    def __init__(
+        self,
+        attempted_depth: int,
+        max_depth: int = MAX_WORKFLOW_DISPATCH_DEPTH,
+    ) -> None:
+        self.attempted_depth = attempted_depth
+        self.max_depth = max_depth
+        super().__init__(
+            f"Workflow dispatch depth {attempted_depth} exceeds the hard limit "
+            f"of {max_depth}."
+        )
+
+
+RecursionGuardViolation = WorkflowDispatchDepthExceeded
+
+
+class ClarificationStateError(RuntimeError):
+    """Raised when a clarification request violates its bounded state contract."""
+
+
+class ToolRegistrationError(RuntimeError):
+    """Raised when deterministic tool registration input is invalid."""
+
 
 class WorkflowEngine:
     """
     Bi-directional YAML/JSON <-> BPMN 2.0 XML State Machine & Orchestrator.
     Supports:
     - ServiceTask (Autonomous Agent Task)
+    - VerificationTask (Deterministic Validation Gate)
+    - CallActivity (Bounded Child Workflow Dispatch)
+    - ClarificationTask (Single-Round Operator Clarification)
+    - ToolRegistrationTask (Post-HITL Tool Registry Write)
     - ParallelGateway (Concurrent Fan-out / Fan-in)
     - ExclusiveGateway (Conditional Branching)
     - UserTask (Human-in-the-Loop Gate)
@@ -390,6 +433,9 @@ class WorkflowEngine:
             "EndEvent": "bpmn:endEvent",
             "ServiceTask": "bpmn:serviceTask",
             "VerificationTask": "bpmn:serviceTask",
+            "CallActivity": "bpmn:callActivity",
+            "ClarificationTask": "bpmn:userTask",
+            "ToolRegistrationTask": "bpmn:serviceTask",
             "UserTask": "bpmn:userTask",
             "ParallelGateway": "bpmn:parallelGateway",
             "ExclusiveGateway": "bpmn:exclusiveGateway",
@@ -428,6 +474,26 @@ class WorkflowEngine:
                 if node.get("prompt_template")
                 else ""
             )
+            node_type_attr = ""
+            if ntype in (
+                "VerificationTask",
+                "ClarificationTask",
+                "ToolRegistrationTask",
+            ):
+                node_type_attr = f' bb:nodeType="{ntype}"'
+            call_attr = ""
+            if ntype == "CallActivity":
+                called_workflow_id = str(
+                    node.get("workflow_id")
+                    or node.get("called_workflow_id")
+                    or node.get("target_workflow_id")
+                    or ""
+                ).strip()
+                if called_workflow_id:
+                    call_attr = (
+                        f' calledElement="{_xml_escape(called_workflow_id)}"'
+                        f' bb:workflowId="{_xml_escape(called_workflow_id)}"'
+                    )
             node_contract_attrs = ""
             for xml_name, field in (
                 ("capabilityTags", "capability_tags"),
@@ -441,11 +507,25 @@ class WorkflowEngine:
                         f' bb:{xml_name}="{_xml_escape(json.dumps(value, sort_keys=True))}"'
                     )
 
+            for xml_name, field in (
+                ("questions", "questions"),
+                ("inputMapping", "input_mapping"),
+                ("outputMapping", "output_mapping"),
+            ):
+                value = node.get(field)
+                if value:
+                    node_contract_attrs += (
+                        f' bb:{xml_name}="'
+                        f'{_xml_escape(json.dumps(value, sort_keys=True))}"'
+                    )
+
             incoming = [e["id"] for e in edges if e.get("target") == nid]
             outgoing = [e["id"] for e in edges if e.get("source") == nid]
 
             lines.append(
-                f'    <{bpmn_tag} id="{nid}" name="{nname}"{agent_attr}{entry_attr}{prompt_attr}{node_contract_attrs}>'
+                f'    <{bpmn_tag} id="{nid}" name="{nname}"{node_type_attr}'
+                f'{call_attr}{agent_attr}{entry_attr}{prompt_attr}'
+                f'{node_contract_attrs}>'
             )
             for inc in incoming:
                 lines.append(f"      <bpmn:incoming>{inc}</bpmn:incoming>")
@@ -562,14 +642,23 @@ class WorkflowEngine:
             f"{{{BPMN_NS}}}endEvent": "EndEvent",
             f"{{{BPMN_NS}}}serviceTask": "ServiceTask",
             f"{{{BPMN_NS}}}task": "ServiceTask",
+            f"{{{BPMN_NS}}}callActivity": "CallActivity",
             f"{{{BPMN_NS}}}userTask": "UserTask",
             f"{{{BPMN_NS}}}parallelGateway": "ParallelGateway",
             f"{{{BPMN_NS}}}exclusiveGateway": "ExclusiveGateway",
+        }
+        explicit_node_types = {
+            "VerificationTask",
+            "ClarificationTask",
+            "ToolRegistrationTask",
         }
 
         for elem in root.iter():
             if elem.tag in tag_lookup:
                 ntype = tag_lookup[elem.tag]
+                explicit_ntype = elem.attrib.get(f"{{{BB_NS}}}nodeType")
+                if explicit_ntype in explicit_node_types:
+                    ntype = explicit_ntype
                 nid = elem.attrib.get("id", f"node_{len(nodes) + 1}")
                 nname = elem.attrib.get("name", nid)
                 agent_id = elem.attrib.get(
@@ -584,7 +673,7 @@ class WorkflowEngine:
                     f"{{{BB_NS}}}promptTemplate"
                 ) or elem.attrib.get("bb:promptTemplate")
 
-                if ntype == "ServiceTask" and not agent_id:
+                if ntype in ("ServiceTask", "VerificationTask") and not agent_id:
                     agent_id = _infer_agent_from_name(nname)
 
                 node_obj: Dict[str, Any] = {
@@ -609,10 +698,32 @@ class WorkflowEngine:
                         node_obj[field] = value
                 if agent_id:
                     node_obj["agent_id"] = agent_id
-                if ntype == "ServiceTask":
+                if ntype in ("ServiceTask", "VerificationTask"):
                     node_obj["entry_type"] = entry_type
                 if prompt_template:
                     node_obj["prompt_template"] = prompt_template
+                if ntype == "CallActivity":
+                    called_workflow_id = (
+                        elem.attrib.get(f"{{{BB_NS}}}workflowId")
+                        or elem.attrib.get("calledElement")
+                        or ""
+                    ).strip()
+                    if called_workflow_id:
+                        node_obj["workflow_id"] = called_workflow_id
+                for xml_name, field in (
+                    ("questions", "questions"),
+                    ("inputMapping", "input_mapping"),
+                    ("outputMapping", "output_mapping"),
+                ):
+                    raw = elem.attrib.get(f"{{{BB_NS}}}{xml_name}")
+                    if raw is None:
+                        continue
+                    try:
+                        value = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(value, (list, dict)):
+                        node_obj[field] = value
                 nodes.append(node_obj)
 
             elif elem.tag == f"{{{BPMN_NS}}}sequenceFlow":
@@ -779,6 +890,15 @@ class WorkflowEngine:
         if initial_context:
             run_context.update(initial_context)
         run_context["initial_prompt"] = initial_prompt
+        try:
+            dispatch_depth = int(run_context.get("dispatch_depth", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("dispatch_depth must be a non-negative integer.") from exc
+        if dispatch_depth < 0:
+            raise ValueError("dispatch_depth must be a non-negative integer.")
+        run_context["dispatch_depth"] = dispatch_depth
+        if run_context.get("parent_run_id"):
+            run_context["parent_run_id"] = str(run_context["parent_run_id"])
 
         run = WorkflowRunModel(
             workflow_id=workflow.id,
@@ -861,6 +981,713 @@ class WorkflowEngine:
             await self._activate_node(session, workflow, run, target_node)
 
         await session.commit()
+
+    async def _fail_workflow_run(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        *,
+        code: str,
+        message: str,
+        node_id: Optional[str] = None,
+    ) -> None:
+        error = {"code": code, "message": message, "node_id": node_id}
+        context = dict(run.context or {})
+        context["last_error"] = error
+        run.context = context
+        run.status = "FAILED"
+        run.current_nodes = []
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-{node_id or 'failure'}",
+                agent_id="workflow-engine",
+                entry_type="critique",
+                content=f"Workflow failure [{code}]: {message}",
+                metadata_={"run_id": str(run.id), **error},
+            )
+        )
+        await session.commit()
+        try:
+            await self._publish_event(
+                {
+                    "event": "workflow.failed",
+                    "workflow_id": workflow.id,
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "status": "FAILED",
+                    "error_code": code,
+                    "summary": message,
+                }
+            )
+        except Exception as exc:
+            logger.warning("Failed to publish workflow failure event: %s", exc)
+
+    async def _dispatch_call_activity(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        node: Dict[str, Any],
+    ) -> None:
+        node_id = str(node.get("id") or "")
+        context = dict(run.context or {})
+        try:
+            current_depth = int(context.get("dispatch_depth", 0))
+        except (TypeError, ValueError) as exc:
+            message = "dispatch_depth must be a non-negative integer."
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="INVALID_DISPATCH_DEPTH",
+                message=message,
+                node_id=node_id,
+            )
+            raise WorkflowDispatchError(message) from exc
+
+        child_depth = current_depth + 1
+        if child_depth > MAX_WORKFLOW_DISPATCH_DEPTH:
+            error = WorkflowDispatchDepthExceeded(child_depth)
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code=error.code,
+                message=str(error),
+                node_id=node_id,
+            )
+            raise error
+
+        called_workflow_id = str(
+            node.get("workflow_id")
+            or node.get("called_workflow_id")
+            or node.get("target_workflow_id")
+            or ""
+        ).strip()
+        if not called_workflow_id:
+            message = f"CallActivity '{node_id}' does not declare a workflow_id."
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="CALL_ACTIVITY_TARGET_MISSING",
+                message=message,
+                node_id=node_id,
+            )
+            raise WorkflowDispatchError(message)
+
+        called_workflow = await session.get(WorkflowModel, called_workflow_id)
+        if called_workflow is None:
+            message = f"CallActivity target workflow '{called_workflow_id}' was not found."
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="CALL_ACTIVITY_TARGET_NOT_FOUND",
+                message=message,
+                node_id=node_id,
+            )
+            raise WorkflowDispatchError(message)
+
+        context["dispatch_depth"] = current_depth
+        context["pending_call_activity"] = {
+            "node_id": node_id,
+            "workflow_id": called_workflow_id,
+            "dispatch_depth": child_depth,
+        }
+        run.context = context
+        run.status = "WAITING_CHILD"
+        run.current_nodes = [node_id]
+        await session.commit()
+
+        child_context: Dict[str, Any] = {
+            "parent_run_id": str(run.id),
+            "dispatch_depth": child_depth,
+            "call_activity_node_id": node_id,
+            "call_activity_parent_workflow_id": workflow.id,
+            "call_activity_output_mapping": dict(
+                node.get("output_mapping") or {}
+            ),
+        }
+        input_mapping = node.get("input_mapping") or {}
+        if isinstance(input_mapping, dict):
+            for source_key, target_key in input_mapping.items():
+                if source_key in context:
+                    child_context[str(target_key)] = context[source_key]
+                elif target_key in context:
+                    child_context[str(source_key)] = context[target_key]
+
+        initial_prompt = str(
+            node.get("prompt_template")
+            or context.get("initial_prompt")
+            or f"Execute child workflow '{called_workflow_id}'."
+        )
+        try:
+            child_run = await self.start_workflow_run(
+                session,
+                called_workflow,
+                initial_prompt,
+                context=child_context,
+            )
+        except Exception as exc:
+            code = getattr(exc, "code", "CHILD_WORKFLOW_START_FAILED")
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code=code,
+                message=str(exc),
+                node_id=node_id,
+            )
+            raise
+
+        parent_context = dict(run.context or {})
+        parent_context["child_run_id"] = str(child_run.id)
+        parent_context["child_workflow_id"] = called_workflow_id
+        parent_context["last_call_activity"] = {
+            "node_id": node_id,
+            "run_id": str(child_run.id),
+            "workflow_id": called_workflow_id,
+            "dispatch_depth": child_depth,
+        }
+        run.context = parent_context
+        await session.commit()
+        try:
+            await self._publish_event(
+                {
+                    "event": "workflow.call_activity_started",
+                    "workflow_id": workflow.id,
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "child_run_id": str(child_run.id),
+                    "child_workflow_id": called_workflow_id,
+                    "dispatch_depth": child_depth,
+                    "status": "WAITING_CHILD",
+                }
+            )
+        except Exception as exc:
+            logger.warning("Failed to publish CallActivity event: %s", exc)
+
+    async def _resume_parent_from_child(
+        self,
+        session: AsyncSession,
+        child_workflow: WorkflowModel,
+        child_run: WorkflowRunModel,
+        summary: str,
+    ) -> None:
+        child_context = dict(child_run.context or {})
+        parent_run_id = child_context.get("parent_run_id")
+        if not parent_run_id:
+            return
+        try:
+            parent_uuid = uuid.UUID(str(parent_run_id))
+        except (TypeError, ValueError):
+            logger.warning(
+                "Child run %s has invalid parent_run_id %r",
+                child_run.id,
+                parent_run_id,
+            )
+            return
+
+        parent_run = await session.get(WorkflowRunModel, parent_uuid)
+        if parent_run is None:
+            logger.warning(
+                "Parent run %s for completed child %s was not found",
+                parent_run_id,
+                child_run.id,
+            )
+            return
+        if parent_run.status != "WAITING_CHILD":
+            return
+        parent_workflow = await session.get(
+            WorkflowModel, parent_run.workflow_id
+        )
+        if parent_workflow is None:
+            return
+
+        outputs = dict(child_context.get("outputs") or {})
+        outputs.setdefault("summary", summary)
+        outputs.setdefault("workflow_id", child_workflow.id)
+        outputs.setdefault("run_id", str(child_run.id))
+        outputs.setdefault("status", child_run.status)
+
+        parent_context = dict(parent_run.context or {})
+        direct_outputs = dict(parent_context.get("child_outputs") or {})
+        direct_outputs.update(outputs)
+        parent_context["child_outputs"] = direct_outputs
+        parent_context["child_outputs_by_workflow"] = {
+            **dict(parent_context.get("child_outputs_by_workflow") or {}),
+            child_workflow.id: outputs,
+        }
+        call_activity_outputs = dict(
+            parent_context.get("call_activity_outputs") or {}
+        )
+        node_id = str(child_context.get("call_activity_node_id") or "")
+        if node_id:
+            call_activity_outputs[node_id] = outputs
+            parent_context["call_activity_outputs"] = call_activity_outputs
+
+        output_mapping = child_context.get("call_activity_output_mapping") or {}
+        if isinstance(output_mapping, dict):
+            for output_key, source_key in output_mapping.items():
+                if source_key in outputs:
+                    parent_context[str(output_key)] = outputs[source_key]
+                elif output_key in outputs:
+                    parent_context[str(output_key)] = outputs[output_key]
+
+        parent_context["last_output"] = summary
+        parent_context["last_child_run_id"] = str(child_run.id)
+        parent_context["last_child_workflow_id"] = child_workflow.id
+        parent_run.context = parent_context
+        parent_run.status = "RUNNING"
+        await session.commit()
+
+        try:
+            await self._publish_event(
+                {
+                    "event": "workflow.parent_resumed",
+                    "workflow_id": parent_workflow.id,
+                    "run_id": str(parent_run.id),
+                    "node_id": node_id,
+                    "child_run_id": str(child_run.id),
+                    "child_workflow_id": child_workflow.id,
+                    "status": "RUNNING",
+                }
+            )
+        except Exception as exc:
+            logger.warning("Failed to publish parent resume event: %s", exc)
+
+        if not node_id:
+            raise WorkflowDispatchError(
+                "Completed child run is missing its CallActivity node id."
+            )
+        await self.advance_from_node(
+            session,
+            parent_workflow,
+            parent_run,
+            node_id,
+            branch_outcome="PASS",
+        )
+
+    @staticmethod
+    def _normalize_clarification_questions(
+        node: Dict[str, Any],
+    ) -> List[Dict[str, str]]:
+        raw_questions = node.get("questions") or []
+        if not isinstance(raw_questions, list):
+            raw_questions = []
+        questions: List[Dict[str, str]] = []
+        used_ids = set()
+        for index, raw_question in enumerate(raw_questions, start=1):
+            if isinstance(raw_question, dict):
+                question_id = str(
+                    raw_question.get("id") or f"question_{index}"
+                ).strip()
+                question_text = str(
+                    raw_question.get("question")
+                    or raw_question.get("text")
+                    or raw_question.get("prompt")
+                    or ""
+                ).strip()
+            else:
+                question_id = f"question_{index}"
+                question_text = str(raw_question).strip()
+            if not question_text:
+                continue
+            if question_id in used_ids:
+                question_id = f"{question_id}_{index}"
+            used_ids.add(question_id)
+            questions.append({"id": question_id, "question": question_text})
+            if len(questions) == MAX_CLARIFICATION_QUESTIONS:
+                break
+        if not questions:
+            fallback = str(node.get("prompt_template") or "").strip()
+            if fallback:
+                questions.append(
+                    {"id": "question_1", "question": fallback}
+                )
+        return questions
+
+    async def _activate_clarification_task(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        node: Dict[str, Any],
+    ) -> None:
+        node_id = str(node.get("id") or "")
+        context = dict(run.context or {})
+        try:
+            clarification_round = int(context.get("clarification_round", 0))
+        except (TypeError, ValueError):
+            clarification_round = 0
+        if clarification_round >= MAX_CLARIFICATION_ROUNDS:
+            message = (
+                "Clarification round limit reached: this run permits at most "
+                f"{MAX_CLARIFICATION_ROUNDS} round."
+            )
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="CLARIFICATION_ROUND_LIMIT_EXCEEDED",
+                message=message,
+                node_id=node_id,
+            )
+            raise ClarificationStateError(message)
+
+        questions = self._normalize_clarification_questions(node)
+        if not questions:
+            message = f"ClarificationTask '{node_id}' does not declare any questions."
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="CLARIFICATION_QUESTIONS_MISSING",
+                message=message,
+                node_id=node_id,
+            )
+            raise ClarificationStateError(message)
+
+        context["clarification_round"] = clarification_round + 1
+        context["clarification_questions"] = questions
+        context["clarification_node_id"] = node_id
+        context["clarification_answered"] = False
+        context["clarification_requested_at"] = datetime.now(
+            timezone.utc
+        ).isoformat()
+        run.context = context
+        run.current_nodes = [node_id]
+        run.status = "AWAITING_CLARIFICATION"
+
+        question_lines = "\n".join(
+            f"{index}. {item['question']}"
+            for index, item in enumerate(questions, start=1)
+        )
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-{node_id}",
+                agent_id="workflow-engine",
+                entry_type="clarification_request",
+                content=(
+                    "Workflow clarification requested:\n"
+                    f"{question_lines}"
+                ),
+                metadata_={
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "round": clarification_round + 1,
+                    "questions": questions,
+                },
+            )
+        )
+        await session.flush()
+        await self._publish_event(
+            {
+                "event": "workflow.awaiting_clarification",
+                "workflow_id": workflow.id,
+                "run_id": str(run.id),
+                "node_id": node_id,
+                "status": "AWAITING_CLARIFICATION",
+                "round": clarification_round + 1,
+                "questions": questions,
+            }
+        )
+        try:
+            from app.channel_gateway import channel_gateway
+            import asyncio
+
+            asyncio.create_task(
+                channel_gateway.notify_text(
+                    "❓ Workflow clarification required\n"
+                    f"Workflow: {workflow.id}\n"
+                    f"Run: {run.id}\n"
+                    f"{question_lines}\n"
+                    "Answer with POST "
+                    f"/api/v1/workflows/runs/{run.id}/clarify"
+                )
+            )
+        except Exception:
+            pass
+
+    async def clarify_workflow_run(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        answers: Any,
+        reviewer_id: Optional[str] = None,
+    ) -> WorkflowRunModel:
+        if run.status != "AWAITING_CLARIFICATION":
+            raise ClarificationStateError(
+                f"Workflow run is {run.status}, not AWAITING_CLARIFICATION."
+            )
+        context = dict(run.context or {})
+        if context.get("clarification_answered"):
+            raise ClarificationStateError(
+                "This workflow run has already consumed its clarification round."
+            )
+
+        questions = context.get("clarification_questions") or []
+        question_ids = [
+            str(item.get("id"))
+            for item in questions
+            if isinstance(item, dict) and item.get("id")
+        ]
+        normalized_answers: Dict[str, str] = {}
+        if isinstance(answers, dict):
+            for key, value in list(answers.items())[:MAX_CLARIFICATION_QUESTIONS]:
+                question_id = str(key)
+                if question_ids and question_id not in question_ids:
+                    continue
+                normalized_answers[question_id] = str(value)
+        elif isinstance(answers, list):
+            for index, value in enumerate(answers[:MAX_CLARIFICATION_QUESTIONS]):
+                question_id = (
+                    question_ids[index]
+                    if index < len(question_ids)
+                    else f"question_{index + 1}"
+                )
+                normalized_answers[question_id] = str(value)
+        else:
+            raise ClarificationStateError(
+                "Clarification answers must be a list or question-id mapping."
+            )
+        if not normalized_answers:
+            raise ClarificationStateError(
+                "At least one clarification answer is required."
+            )
+
+        history = list(context.get("clarification_history") or [])
+        history.append(
+            {
+                "round": int(context.get("clarification_round", 1)),
+                "answers": normalized_answers,
+                "reviewer_id": reviewer_id,
+                "answered_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        context["clarification_answers"] = normalized_answers
+        context["clarification_history"] = history
+        context["clarification_answered"] = True
+        run.context = context
+        run.status = "RUNNING"
+
+        answer_lines = "\n".join(
+            f"{question_id}: {answer}"
+            for question_id, answer in normalized_answers.items()
+        )
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-clarification-answer",
+                agent_id=reviewer_id or "operator",
+                entry_type="clarification_answer",
+                content=(
+                    "Workflow clarification answered:\n"
+                    f"{answer_lines}"
+                ),
+                metadata_={
+                    "run_id": str(run.id),
+                    "node_id": context.get("clarification_node_id"),
+                    "round": int(context.get("clarification_round", 1)),
+                    "answers": normalized_answers,
+                },
+            )
+        )
+        await session.flush()
+        await self._publish_event(
+            {
+                "event": "workflow.clarified",
+                "workflow_id": workflow.id,
+                "run_id": str(run.id),
+                "node_id": context.get("clarification_node_id"),
+                "status": "RUNNING",
+                "answers": normalized_answers,
+            }
+        )
+        await self.advance_from_node(
+            session,
+            workflow,
+            run,
+            str(context.get("clarification_node_id") or ""),
+            branch_outcome="PASS",
+        )
+        return run
+
+    async def _activate_tool_registration(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        node: Dict[str, Any],
+    ) -> None:
+        node_id = str(node.get("id") or "")
+        context = dict(run.context or {})
+        approval_node_id = str(
+            node.get("approval_node_id")
+            or context.get("tool_registration_hitl_node_id")
+            or ""
+        ).strip()
+        approved_nodes = {
+            str(item) for item in (context.get("approved_workflow_nodes") or [])
+        }
+        if not approval_node_id or approval_node_id not in approved_nodes:
+            message = (
+                "Tool registration requires an approved HITL node "
+                f"'{approval_node_id or '<unspecified>'}'."
+            )
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="TOOL_REGISTRATION_REQUIRES_APPROVAL",
+                message=message,
+                node_id=node_id,
+            )
+            raise ToolRegistrationError(message)
+
+        registration = context.get("tool_registration")
+        if not isinstance(registration, dict):
+            message = (
+                "Tool registration requires structured context "
+                "'tool_registration'."
+            )
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="TOOL_REGISTRATION_SPEC_MISSING",
+                message=message,
+                node_id=node_id,
+            )
+            raise ToolRegistrationError(message)
+
+        required_fields = (
+            "tool_id",
+            "description",
+            "consumes_type",
+            "produces_type",
+            "command",
+        )
+        missing = [
+            field
+            for field in required_fields
+            if not str(registration.get(field) or "").strip()
+        ]
+        if missing:
+            message = (
+                "Tool registration specification is missing required fields: "
+                f"{', '.join(missing)}."
+            )
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="TOOL_REGISTRATION_SPEC_INVALID",
+                message=message,
+                node_id=node_id,
+            )
+            raise ToolRegistrationError(message)
+
+        tool_id = str(registration["tool_id"]).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tool_id):
+            message = f"Tool registration id '{tool_id}' is invalid."
+            await self._fail_workflow_run(
+                session,
+                workflow,
+                run,
+                code="TOOL_REGISTRATION_SPEC_INVALID",
+                message=message,
+                node_id=node_id,
+            )
+            raise ToolRegistrationError(message)
+
+        input_schema = registration.get("input_schema")
+        if not isinstance(input_schema, dict):
+            input_schema = {"type": "object", "properties": {}}
+        tool_name = str(registration.get("name") or tool_id).strip()
+        tool_description = str(registration["description"]).strip()
+        consumes_type = str(registration["consumes_type"]).strip()
+        produces_type = str(registration["produces_type"]).strip()
+        command = str(registration["command"]).strip()
+
+        tool = await session.get(MCPToolModel, tool_id)
+        if tool is None:
+            tool = MCPToolModel(
+                id=tool_id,
+                name=tool_name,
+                description=tool_description,
+                server_name="tool-builder-mcp",
+                transport="builtin",
+                endpoint_config={"bash_command": command},
+                input_schema=input_schema,
+                consumes_type=consumes_type,
+                produces_type=produces_type,
+                requires_approval=True,
+            )
+            session.add(tool)
+        else:
+            tool.name = tool_name
+            tool.description = tool_description
+            tool.server_name = "tool-builder-mcp"
+            tool.transport = "builtin"
+            tool.endpoint_config = {"bash_command": command}
+            tool.input_schema = input_schema
+            tool.consumes_type = consumes_type
+            tool.produces_type = produces_type
+            tool.requires_approval = True
+        await session.flush()
+
+        registered_tool = {
+            "tool_id": tool_id,
+            "name": tool_name,
+            "description": tool_description,
+            "consumes_type": consumes_type,
+            "produces_type": produces_type,
+            "requires_approval": True,
+        }
+        context["registered_tool"] = registered_tool
+        run.context = context
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-{node_id}",
+                agent_id="workflow-engine",
+                entry_type="test_result",
+                content=(
+                    f"Tool '{tool_id}' registered after HITL approval with "
+                    "execution approval enabled."
+                ),
+                metadata_={
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "approval_node_id": approval_node_id,
+                    "tool": registered_tool,
+                },
+            )
+        )
+        await session.flush()
+        await self._publish_event(
+            {
+                "event": "tool.registered",
+                "workflow_id": workflow.id,
+                "run_id": str(run.id),
+                "node_id": node_id,
+                "approval_node_id": approval_node_id,
+                "tool": registered_tool,
+            }
+        )
+        await self.advance_from_node(
+            session,
+            workflow,
+            run,
+            node_id,
+            branch_outcome="PASS",
+        )
 
     async def _activate_node(
         self,
@@ -970,6 +1797,22 @@ class WorkflowEngine:
             await self._complete_workflow_run(session, workflow, run, nid)
             return
 
+        if ntype == "CallActivity":
+            await self._dispatch_call_activity(session, workflow, run, node)
+            return
+
+        if ntype == "ClarificationTask":
+            await self._activate_clarification_task(
+                session, workflow, run, node
+            )
+            return
+
+        if ntype == "ToolRegistrationTask":
+            await self._activate_tool_registration(
+                session, workflow, run, node
+            )
+            return
+
         if ntype == "UserTask":
             # Check active workflow node auto-approval policy (Invariant 16)
             from app.models import ApprovalPolicyModel
@@ -983,6 +1826,14 @@ class WorkflowEngine:
             node_policy = pol_res.scalar_one_or_none()
 
             if node_policy:
+                context = dict(run.context or {})
+                approved_nodes = list(
+                    context.get("approved_workflow_nodes") or []
+                )
+                if nid not in approved_nodes:
+                    approved_nodes.append(nid)
+                context["approved_workflow_nodes"] = approved_nodes
+                run.context = context
                 auto_entry = BlackboardEntryModel(
                     workflow_id=workflow.id,
                     task_id=f"run-{run.id}-{nid}",
@@ -1201,6 +2052,14 @@ class WorkflowEngine:
             summary_lines.append(f"Completed workflow `{workflow.id}`.")
 
         summary_text = "\n\n".join(summary_lines)
+        completed_context = dict(run.context or {})
+        completed_outputs = dict(completed_context.get("outputs") or {})
+        completed_outputs.setdefault("summary", summary_text)
+        completed_outputs.setdefault("workflow_id", workflow.id)
+        completed_outputs.setdefault("run_id", str(run.id))
+        completed_outputs.setdefault("status", "COMPLETED")
+        completed_context["outputs"] = completed_outputs
+        run.context = completed_context
 
         # Sanitize and ground links in summary text to prevent hallucinated URLs leaking
         sanitized_text, grounding_report = sanitize_and_ground_links(
@@ -1256,6 +2115,10 @@ class WorkflowEngine:
             )
         except Exception:
             pass
+
+        await self._resume_parent_from_child(
+            session, workflow, run, sanitized_text
+        )
 
     async def _run_deterministic_verification(
         self,

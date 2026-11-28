@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -228,6 +228,9 @@ class WorkflowNode(BaseModel):
         "EndEvent",
         "ServiceTask",
         "VerificationTask",
+        "CallActivity",
+        "ClarificationTask",
+        "ToolRegistrationTask",
         "ParallelGateway",
         "ExclusiveGateway",
         "UserTask",
@@ -239,6 +242,11 @@ class WorkflowNode(BaseModel):
     verify_command: Optional[str] = None
     verify_mode: Optional[str] = None
     max_iterations: Optional[int] = 3
+    workflow_id: Optional[str] = None
+    questions: List[Union[str, Dict[str, str]]] = Field(default_factory=list)
+    input_mapping: Dict[str, str] = Field(default_factory=dict)
+    output_mapping: Dict[str, str] = Field(default_factory=dict)
+    approval_node_id: Optional[str] = None
     capability_tags: List[str] = Field(default_factory=list)
     required_tools: List[str] = Field(default_factory=list)
     input_contract: Dict[str, Any] = Field(default_factory=dict)
@@ -339,6 +347,11 @@ class WorkflowRunResponse(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkflowClarificationRequest(BaseModel):
+    answers: Union[Dict[str, str], List[str]]
+    reviewer_id: Optional[str] = None
 
 
 # --- HITL Ticket Schemas ---

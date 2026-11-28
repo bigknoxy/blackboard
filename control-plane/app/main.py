@@ -90,6 +90,7 @@ from app.schemas import (
     ToolChainResponse,
     ToolInvokeRequest,
     ToolInvokeResponse,
+    WorkflowClarificationRequest,
     WorkflowCreate,
     WorkflowPreflightRequest,
     WorkflowPreflightResponse,
@@ -101,6 +102,7 @@ from app.schemas import (
 from app.workflow_engine import (
     REDIS_EVENTS_CHANNEL,
     WORKFLOW_CONTRACT_FIELDS,
+    ClarificationStateError,
     preflight_check_workflow,
     workflow_engine,
 )
@@ -255,7 +257,11 @@ async def seed_initial_state() -> None:
                     "api_key": None,
                     "temperature": 0.1,
                 },
-                "allowed_tools": ["pytest_sandbox_runner", "repo_search"],
+                "allowed_tools": [
+                    "pytest_sandbox_runner",
+                    "bash_executor",
+                    "repo_search",
+                ],
                 "subscribed_events": ["code.published"],
             },
             {
@@ -406,7 +412,43 @@ async def seed_initial_state() -> None:
                 )
         await session.commit()
 
-        # 5. Seed initial backlog & ideas if table is empty
+        # 5. Ensure the deterministic tool-builder pipeline is registered.
+        tool_builder = await session.get(
+            WorkflowModel, "tool_builder_pipeline"
+        )
+        if tool_builder is None:
+            tool_builder_candidates = [
+                WORKFLOWS_DIR / "tool_builder_pipeline.yaml",
+                Path(__file__).resolve().parent.parent.parent
+                / "workflows"
+                / "tool_builder_pipeline.yaml",
+            ]
+            for yaml_path in tool_builder_candidates:
+                if not yaml_path.exists():
+                    continue
+                raw_yaml = yaml_path.read_text(encoding="utf-8")
+                parsed = workflow_engine.parse_yaml_to_graph(raw_yaml)
+                state_graph = workflow_engine.ensure_lifecycle_events(
+                    workflow_engine.normalize_state_graph(parsed)
+                )
+                session.add(
+                    WorkflowModel(
+                        id="tool_builder_pipeline",
+                        name=parsed["name"],
+                        description=parsed.get("description", ""),
+                        state_graph=state_graph,
+                        yaml_source=raw_yaml,
+                        bpmn_xml=workflow_engine.graph_to_bpmn_xml(
+                            "tool_builder_pipeline",
+                            parsed["name"],
+                            state_graph,
+                        ),
+                    )
+                )
+                await session.flush()
+                break
+
+        # 6. Seed initial backlog & ideas if table is empty
         res_backlog = await session.execute(select(BacklogItemModel).limit(1))
         if not res_backlog.scalars().first():
             initial_backlog = [
@@ -1089,6 +1131,39 @@ async def list_workflow_runs(
     return list(res.scalars().all())
 
 
+@app.post(
+    "/api/v1/workflows/runs/{run_id}/clarify",
+    response_model=WorkflowRunResponse,
+)
+async def clarify_workflow_run(
+    run_id: uuid.UUID,
+    payload: WorkflowClarificationRequest,
+    session: AsyncSession = Depends(get_db),
+) -> WorkflowRunModel:
+    run = await session.get(WorkflowRunModel, run_id)
+    if run is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workflow run '{run_id}' not found.",
+        )
+    workflow = await session.get(WorkflowModel, run.workflow_id)
+    if workflow is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workflow '{run.workflow_id}' not found.",
+        )
+    try:
+        return await workflow_engine.clarify_workflow_run(
+            session,
+            workflow,
+            run,
+            payload.answers,
+            reviewer_id=payload.reviewer_id,
+        )
+    except ClarificationStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 # ==============================================================================
 # 5. SHARED BLACKBOARD SYSTEM & HITL GATES (/api/v1/blackboard)
 # ==============================================================================
@@ -1505,6 +1580,14 @@ async def decide_hitl_ticket(
                 run = None
             if run:
                 if payload.decision == "APPROVED":
+                    context = dict(run.context or {})
+                    approved_nodes = list(
+                        context.get("approved_workflow_nodes") or []
+                    )
+                    if node_id not in approved_nodes:
+                        approved_nodes.append(node_id)
+                    context["approved_workflow_nodes"] = approved_nodes
+                    run.context = context
                     await workflow_engine.advance_from_node(
                         session, wf, run, node_id, branch_outcome="PASS"
                     )

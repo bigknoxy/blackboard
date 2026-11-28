@@ -265,7 +265,7 @@ class WorkflowRunModel(Base):
     )
     status: Mapped[str] = mapped_column(
         String(64), nullable=False, default="RUNNING"
-    )  # RUNNING | AWAITING_APPROVAL | COMPLETED | FAILED
+    )  # RUNNING | AWAITING_APPROVAL | AWAITING_CLARIFICATION | WAITING_CHILD | COMPLETED | FAILED
     current_nodes: Mapped[List[str]] = mapped_column(
         JSONB, nullable=False, default=list
     )

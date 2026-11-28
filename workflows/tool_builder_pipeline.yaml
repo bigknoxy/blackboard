@@ -1,0 +1,133 @@
+id: tool_builder_pipeline
+name: Deterministic Tool Builder Pipeline
+description: >
+  Deterministic tool construction pipeline: Architect specification -> Coder implementation ->
+  pytest verification gate -> Security Auditor RBAC/sandbox review -> Operator HITL -> tool registration.
+capability_tags:
+  - tool_creation
+  - code_generation
+  - deterministic_verification
+  - security_audit
+  - rbac
+  - hitl
+  - tool_registration
+required_tools:
+  - repo_search
+  - ast_complexity_analyzer
+  - pytest_sandbox_runner
+  - bash_executor
+  - static_security_scanner
+input_contract:
+  type: tool_builder_request
+  source_type: query_keyword
+  required_fields:
+    - tool_registration
+output_contract:
+  type: registered_tool
+  target_type: security_audit_report
+  required_fields:
+    - tool_specification
+    - implementation
+    - test_results
+    - security_findings
+    - operator_approval
+nodes:
+  - id: start_tool_builder
+    name: Tool Builder Requested
+    type: StartEvent
+
+  - id: stage_architect_tool_spec
+    name: Architect Tool Specification
+    type: ServiceTask
+    agent_id: architect
+    entry_type: spec
+    required_tools:
+      - repo_search
+      - ast_complexity_analyzer
+    prompt_template: >
+      Define the requested tool's structured interface contract, capability tags,
+      consumed and produced artifact types, sandbox boundary, and executable command
+      requirements. Preserve the operator-supplied tool_registration fields exactly.
+
+  - id: stage_coder_tool_implementation
+    name: Coder Tool Implementation
+    type: ServiceTask
+    agent_id: coder
+    entry_type: code
+    required_tools:
+      - repo_search
+      - ast_complexity_analyzer
+    prompt_template: >
+      Implement the Architect-specified tool in the repository. Follow least privilege,
+      use the sanitized subprocess environment, and publish the implementation and
+      exact verification scope to the Blackboard.
+
+  - id: stage_tool_pytest_gate
+    name: Deterministic Pytest Gate
+    type: VerificationTask
+    agent_id: qa-tester
+    entry_type: test_result
+    required_tools:
+      - pytest_sandbox_runner
+      - bash_executor
+    verify_command: "pytest tests/unit/ -q --tb=short"
+    max_iterations: 3
+    timeout: 60
+    trusted_command: true
+
+  - id: stage_security_tool_audit
+    name: Security Auditor RBAC and Sandbox Audit
+    type: ServiceTask
+    agent_id: sec-auditor
+    entry_type: critique
+    required_tools:
+      - ast_complexity_analyzer
+      - static_security_scanner
+    prompt_template: >
+      Audit the candidate tool for RBAC violations, command injection, secret exposure,
+      unsafe environment access, approval bypass, and sandbox escape risks. Publish a
+      blocking critique for every finding before the operator gate.
+
+  - id: stage_tool_hitl
+    name: Operator Tool Registration Approval
+    type: UserTask
+    agent_id: human-operator
+    prompt_template: >
+      Review the tool specification, implementation, deterministic pytest report, and
+      Security Auditor findings. Approve only if the executable tool is safe to register
+      with per-invocation approval enabled.
+
+  - id: stage_register_tool
+    name: Register Approved Tool
+    type: ToolRegistrationTask
+    approval_node_id: stage_tool_hitl
+    prompt_template: >
+      Register the structured tool_registration contract in mcp_tools after the
+      preceding operator gate has been approved.
+
+  - id: end_tool_builder
+    name: Tool Builder Completed
+    type: EndEvent
+
+edges:
+  - id: tbflow_1
+    source: start_tool_builder
+    target: stage_architect_tool_spec
+  - id: tbflow_2
+    source: stage_architect_tool_spec
+    target: stage_coder_tool_implementation
+  - id: tbflow_3
+    source: stage_coder_tool_implementation
+    target: stage_tool_pytest_gate
+  - id: tbflow_4
+    source: stage_tool_pytest_gate
+    target: stage_security_tool_audit
+  - id: tbflow_5
+    source: stage_security_tool_audit
+    target: stage_tool_hitl
+  - id: tbflow_6
+    source: stage_tool_hitl
+    target: stage_register_tool
+  - id: tbflow_7
+    source: stage_register_tool
+    target: end_tool_builder
