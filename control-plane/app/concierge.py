@@ -440,6 +440,45 @@ class ConciergeAdminAgent:
                 }
             )
 
+        explicit_master_dispatch = bool(
+            re.match(r"^(?:master\s+)?dispatch\b", lowered)
+        )
+        unmatched_workflow_intent = (
+            semantic_routing_active
+            and (decision or {}).get("intent") == "trigger_workflow"
+            and not (decision or {}).get("workflow_id")
+            and not rules.has_explicit_operator_command
+        )
+        if (explicit_master_dispatch or unmatched_workflow_intent) and not tool_calls_executed:
+            master_wf = await session.get(WorkflowModel, "master_dispatch_pipeline")
+            if master_wf is not None:
+                dispatch_goal = re.sub(
+                    r"^(?:master\s+)?dispatch\s*:?\s*", "", msg, flags=re.IGNORECASE
+                ).strip() or msg
+                run = await workflow_engine.start_workflow_run(
+                    session,
+                    master_wf,
+                    initial_prompt=dispatch_goal,
+                    initial_context={
+                        "goal": dispatch_goal,
+                        "allow_clarification": True,
+                        "allow_auto_build": True,
+                        "deliverable_category": categorize_deliverable(dispatch_goal),
+                    },
+                )
+                run_ctx = dict(run.context or {})
+                tool_calls_executed.append(
+                    {
+                        "tool": "master_dispatch",
+                        "workflow_id": master_wf.id,
+                        "run_id": str(run.id),
+                        "status": run.status,
+                        "action_taken": run_ctx.get("action_taken"),
+                        "target_workflow_id": run_ctx.get("target_workflow_id"),
+                        "child_run_id": run_ctx.get("child_run_id"),
+                    }
+                )
+
         if rules.explicit_workflow_id or rules.explicit_workflow_trigger:
             wf_id = rules.explicit_workflow_id or (
                 req.workflow_id or "code_review_pipeline"
@@ -1175,7 +1214,7 @@ class ConciergeAdminAgent:
         mutating_tools = {
             "upsert_agent", "store_memory", "capture_idea", "inject_steering",
             "create_dynamic_tool", "dynamic_workflow_architect", "trigger_workflow",
-            "manage_approval_policy", "assign_tool_to_agent"
+            "master_dispatch", "manage_approval_policy", "assign_tool_to_agent"
         }
         if any(tc.get("tool") in mutating_tools for tc in tool_calls_executed):
             self.invalidate_state_cache()
