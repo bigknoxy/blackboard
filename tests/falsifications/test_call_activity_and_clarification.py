@@ -346,6 +346,7 @@ async def test_tool_builder_pipeline_yaml_bpmn_roundtrip_and_preflight(db_sessio
                     description=tid,
                     consumes_type=c_type,
                     produces_type=p_type,
+                    requires_approval=(tid == "bash_executor"),
                 )
             )
         else:
