@@ -358,12 +358,12 @@ class WorkflowEngine:
         input_contract = state_graph.get("input_contract") or {}
         output_contract = state_graph.get("output_contract") or {}
         source_type = (
-            contract_type(input_contract, ("source_type", "consumes_type", "type"))
+            contract_type(input_contract, ("source_type",))
             if isinstance(input_contract, dict)
             else None
         )
         target_type = (
-            contract_type(output_contract, ("target_type", "produces_type", "type"))
+            contract_type(output_contract, ("target_type",))
             if isinstance(output_contract, dict)
             else None
         )
@@ -1133,8 +1133,16 @@ class WorkflowEngine:
                 elif target_key in context:
                     child_context[str(source_key)] = context[target_key]
 
+        for _forward_key in ("goal", "clarification_answers", "initial_prompt"):
+            if _forward_key in context and _forward_key not in child_context:
+                child_context[_forward_key] = context[_forward_key]
+
+        parent_goal = str(
+            context.get("goal") or context.get("initial_prompt") or ""
+        ).strip()
         initial_prompt = str(
-            node.get("prompt_template")
+            (parent_goal if parent_goal else None)
+            or node.get("prompt_template")
             or context.get("initial_prompt")
             or f"Execute child workflow '{called_workflow_id}'."
         )

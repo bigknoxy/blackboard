@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 import httpx
 from contextlib import asynccontextmanager
@@ -114,6 +115,33 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+
+
+class _SecretRedactingFilter(logging.Filter):
+    _PATTERNS = (
+        (re.compile(r"/bot[^/\s]+/"), "/bot[REDACTED]/"),
+        (re.compile(r"([?&]key=)[^&\s]+"), r"\1[REDACTED]"),
+        (re.compile(r"(/api/webhooks/\d+/)[^\s/]+"), r"\1[REDACTED]"),
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            for pattern, replacement in self._PATTERNS:
+                message = pattern.sub(replacement, message)
+            record.msg = message
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger().addFilter(_SecretRedactingFilter())
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_SecretRedactingFilter())
+
 logger = logging.getLogger("blackboard.main")
 
 LOCAL_OLLAMA_URL = os.getenv("LOCAL_OLLAMA_URL", "http://192.168.1.150:11434")
@@ -1126,12 +1154,15 @@ async def trigger_workflow_run(
     response_model=List[WorkflowRunResponse],
 )
 async def list_workflow_runs(
-    workflow_id: str, session: AsyncSession = Depends(get_db)
+    workflow_id: str,
+    limit: int = Query(default=200, ge=1, le=1000),
+    session: AsyncSession = Depends(get_db),
 ) -> List[WorkflowRunModel]:
     stmt = (
         select(WorkflowRunModel)
         .where(WorkflowRunModel.workflow_id == workflow_id)
         .order_by(WorkflowRunModel.created_at.desc())
+        .limit(limit)
     )
     res = await session.execute(stmt)
     return list(res.scalars().all())
@@ -1514,9 +1545,11 @@ async def create_blackboard_edge(
     response_model=BlackboardGraphResponse,
 )
 async def get_blackboard_graph(
-    workflow_id: str, session: AsyncSession = Depends(get_db)
+    workflow_id: str,
+    limit: int = Query(default=200, ge=1, le=1000),
+    session: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    graph_data = await graph_engine.get_full_graph(session, workflow_id)
+    graph_data = await graph_engine.get_full_graph(session, workflow_id, limit=limit)
     lineage = await graph_engine.get_active_lineage(session, workflow_id)
     return {
         "workflow_id": workflow_id,
@@ -1599,6 +1632,7 @@ async def notify_task_completed(
 async def list_hitl_tickets(
     status: Optional[str] = Query(default=None),
     workflow_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=1000),
     session: AsyncSession = Depends(get_db),
 ) -> List[HITLTicketModel]:
     stmt = select(HITLTicketModel).order_by(HITLTicketModel.created_at.desc())
@@ -1606,6 +1640,7 @@ async def list_hitl_tickets(
         stmt = stmt.where(HITLTicketModel.status == status)
     if workflow_id:
         stmt = stmt.where(HITLTicketModel.workflow_id == workflow_id)
+    stmt = stmt.limit(limit)
     res = await session.execute(stmt)
     return list(res.scalars().all())
 

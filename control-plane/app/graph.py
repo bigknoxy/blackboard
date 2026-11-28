@@ -267,15 +267,18 @@ class BlackboardGraphEngine:
         self,
         session: AsyncSession,
         workflow_id: str,
+        limit: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Fetch all nodes and edges for visualization in Web Cockpit Graph Canvas."""
+        """Fetch nodes and edges for visualization in Web Cockpit Graph Canvas."""
         nodes_stmt = (
             select(BlackboardNodeModel)
             .where(BlackboardNodeModel.workflow_id == workflow_id)
-            .order_by(BlackboardNodeModel.created_at.asc())
+            .order_by(BlackboardNodeModel.created_at.desc())
         )
+        if limit is not None:
+            nodes_stmt = nodes_stmt.limit(limit)
         nodes_res = await session.execute(nodes_stmt)
-        nodes = nodes_res.scalars().all()
+        nodes = list(nodes_res.scalars().all())
 
         node_ids = [n.id for n in nodes]
         if not node_ids:
@@ -287,10 +290,10 @@ class BlackboardGraphEngine:
                 BlackboardEdgeModel.source_id.in_(node_ids),
                 BlackboardEdgeModel.target_id.in_(node_ids),
             )
-            .order_by(BlackboardEdgeModel.created_at.asc())
+            .order_by(BlackboardEdgeModel.created_at.desc())
         )
         edges_res = await session.execute(edges_stmt)
-        edges = edges_res.scalars().all()
+        edges = list(edges_res.scalars().all())
 
         return {
             "workflow_id": workflow_id,
