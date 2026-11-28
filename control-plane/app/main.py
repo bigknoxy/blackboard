@@ -91,6 +91,8 @@ from app.schemas import (
     ToolInvokeRequest,
     ToolInvokeResponse,
     WorkflowClarificationRequest,
+    DispatchRequest,
+    DispatchResponse,
     WorkflowCreate,
     WorkflowPreflightRequest,
     WorkflowPreflightResponse,
@@ -412,18 +414,21 @@ async def seed_initial_state() -> None:
                 )
         await session.commit()
 
-        # 5. Ensure the deterministic tool-builder pipeline is registered.
-        tool_builder = await session.get(
-            WorkflowModel, "tool_builder_pipeline"
-        )
-        if tool_builder is None:
-            tool_builder_candidates = [
-                WORKFLOWS_DIR / "tool_builder_pipeline.yaml",
+        # 5. Ensure deterministic tool-builder & master-dispatch pipelines are registered.
+        for required_wf_id, filename in (
+            ("tool_builder_pipeline", "tool_builder_pipeline.yaml"),
+            ("master_dispatch_pipeline", "master_dispatch_pipeline.yaml"),
+        ):
+            existing_req_wf = await session.get(WorkflowModel, required_wf_id)
+            if existing_req_wf is not None:
+                continue
+            wf_candidates = [
+                WORKFLOWS_DIR / filename,
                 Path(__file__).resolve().parent.parent.parent
                 / "workflows"
-                / "tool_builder_pipeline.yaml",
+                / filename,
             ]
-            for yaml_path in tool_builder_candidates:
+            for yaml_path in wf_candidates:
                 if not yaml_path.exists():
                     continue
                 raw_yaml = yaml_path.read_text(encoding="utf-8")
@@ -433,13 +438,13 @@ async def seed_initial_state() -> None:
                 )
                 session.add(
                     WorkflowModel(
-                        id="tool_builder_pipeline",
+                        id=required_wf_id,
                         name=parsed["name"],
                         description=parsed.get("description", ""),
                         state_graph=state_graph,
                         yaml_source=raw_yaml,
                         bpmn_xml=workflow_engine.graph_to_bpmn_xml(
-                            "tool_builder_pipeline",
+                            required_wf_id,
                             parsed["name"],
                             state_graph,
                         ),
@@ -1162,6 +1167,78 @@ async def clarify_workflow_run(
         )
     except ClarificationStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/v1/dispatch",
+    response_model=DispatchResponse,
+    status_code=201,
+)
+async def dispatch_goal(
+    payload: DispatchRequest,
+    session: AsyncSession = Depends(get_db),
+) -> DispatchResponse:
+    master_wf = await session.get(WorkflowModel, "master_dispatch_pipeline")
+    if master_wf is None:
+        wf_candidates = [
+            WORKFLOWS_DIR / "master_dispatch_pipeline.yaml",
+            Path(__file__).resolve().parent.parent.parent
+            / "workflows"
+            / "master_dispatch_pipeline.yaml",
+        ]
+        for yaml_path in wf_candidates:
+            if not yaml_path.exists():
+                continue
+            raw_yaml = yaml_path.read_text(encoding="utf-8")
+            parsed = workflow_engine.parse_yaml_to_graph(raw_yaml)
+            state_graph = workflow_engine.ensure_lifecycle_events(
+                workflow_engine.normalize_state_graph(parsed)
+            )
+            master_wf = WorkflowModel(
+                id="master_dispatch_pipeline",
+                name=parsed["name"],
+                description=parsed.get("description", ""),
+                state_graph=state_graph,
+                yaml_source=raw_yaml,
+                bpmn_xml=workflow_engine.graph_to_bpmn_xml(
+                    "master_dispatch_pipeline",
+                    parsed["name"],
+                    state_graph,
+                ),
+            )
+            session.add(master_wf)
+            await session.commit()
+            await session.refresh(master_wf)
+            break
+    if master_wf is None:
+        raise HTTPException(
+            status_code=503,
+            detail="master_dispatch_pipeline is not registered.",
+        )
+
+    run_context = dict(payload.context or {})
+    run_context["goal"] = payload.goal
+    run_context["allow_clarification"] = payload.allow_clarification
+    run_context["allow_auto_build"] = payload.allow_auto_build
+
+    run = await workflow_engine.start_workflow_run(
+        session,
+        master_wf,
+        initial_prompt=payload.goal,
+        context=run_context,
+    )
+    ctx = dict(run.context or {})
+    return DispatchResponse(
+        run_id=run.id,
+        workflow_id=master_wf.id,
+        status=run.status,
+        action_taken=str(ctx.get("action_taken") or run.status),
+        target_workflow_id=ctx.get("target_workflow_id"),
+        child_run_id=ctx.get("child_run_id"),
+        decision=ctx.get("dispatch_decision"),
+        preflight=ctx.get("dispatch_preflight"),
+        clarification_questions=list(ctx.get("clarification_questions") or []),
+    )
 
 
 # ==============================================================================

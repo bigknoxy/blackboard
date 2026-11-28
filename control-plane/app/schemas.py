@@ -231,6 +231,8 @@ class WorkflowNode(BaseModel):
         "CallActivity",
         "ClarificationTask",
         "ToolRegistrationTask",
+        "DecisionTask",
+        "PreflightTask",
         "ParallelGateway",
         "ExclusiveGateway",
         "UserTask",
@@ -352,6 +354,25 @@ class WorkflowRunResponse(BaseModel):
 class WorkflowClarificationRequest(BaseModel):
     answers: Union[Dict[str, str], List[str]]
     reviewer_id: Optional[str] = None
+
+
+class DispatchRequest(BaseModel):
+    goal: str = Field(..., min_length=1)
+    context: Dict[str, Any] = Field(default_factory=dict)
+    allow_clarification: bool = True
+    allow_auto_build: bool = True
+
+
+class DispatchResponse(BaseModel):
+    run_id: uuid.UUID
+    workflow_id: str = "master_dispatch_pipeline"
+    status: str
+    action_taken: str
+    target_workflow_id: Optional[str] = None
+    child_run_id: Optional[str] = None
+    decision: Optional[Dict[str, Any]] = None
+    preflight: Optional[Dict[str, Any]] = None
+    clarification_questions: List[Dict[str, str]] = Field(default_factory=list)
 
 
 # --- HITL Ticket Schemas ---

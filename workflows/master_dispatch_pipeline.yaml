@@ -1,0 +1,138 @@
+id: master_dispatch_pipeline
+name: Master Dispatch & Capability Orchestration Pipeline
+description: >
+  Master dispatch workflow: matches operator goals against the Workflow Registry via DecisionEngine,
+  verifies Tools Registry and Agent RBAC deterministically via PreflightTask, asks bounded clarifying
+  questions when ambiguous (max 1 round, <= 3 questions), synthesizes missing tools or workflows via
+  deterministic child pipelines, and dispatches the target workflow.
+capability_tags:
+  - master_dispatch
+  - workflow_routing
+  - preflight_verification
+  - clarification
+  - capability_synthesis
+required_tools:
+  - repo_search
+input_contract:
+  type: dispatch_goal
+  required_fields:
+    - goal
+output_contract:
+  type: dispatch_outcome
+  required_fields:
+    - decision
+    - preflight
+    - action_taken
+nodes:
+  - id: start_master_dispatch
+    name: Dispatch Goal Received
+    type: StartEvent
+
+  - id: stage_decision_match
+    name: Match Workflow Registry (DecisionEngine)
+    type: DecisionTask
+    prompt_template: >
+      Evaluate the operator's goal against registered workflows and tools to choose
+      MATCH, NO_MATCH, or NEEDS_CLARIFICATION.
+
+  - id: gateway_decision_route
+    name: Route Decision Verdict
+    type: ExclusiveGateway
+
+  - id: stage_clarify_goal
+    name: Bounded Operator Clarification
+    type: ClarificationTask
+    questions:
+      - id: target_outcome
+        question: "What concrete deliverable or outcome do you expect?"
+      - id: target_scope
+        question: "Which repository, service, or domain does this apply to?"
+
+  - id: stage_build_missing_workflow
+    name: Build Missing Workflow (Meta-Architect)
+    type: CallActivity
+    workflow_id: meta_workflow_architect
+    prompt_template: >
+      Synthesize a validated workflow matching the operator's goal and register it
+      through security audit and HITL sign-off.
+
+  - id: stage_preflight_check
+    name: Deterministic Tool & RBAC Preflight
+    type: PreflightTask
+    prompt_template: >
+      Deterministically verify workflow existence, required MCP tools, agent RBAC,
+      and tool capability chain before execution.
+
+  - id: gateway_preflight_route
+    name: Route Preflight Verdict
+    type: ExclusiveGateway
+
+  - id: stage_build_missing_tools
+    name: Build Missing Tools (Tool Builder)
+    type: CallActivity
+    workflow_id: tool_builder_pipeline
+    prompt_template: >
+      Build, verify, security-audit, and register missing MCP tools required by the
+      matched workflow.
+
+  - id: stage_execute_target_workflow
+    name: Execute Target Workflow
+    type: CallActivity
+    workflow_id: "{{target_workflow_id}}"
+    prompt_template: >
+      Execute the matched or newly synthesized target workflow for the operator's goal.
+
+  - id: end_master_dispatch
+    name: Master Dispatch Complete
+    type: EndEvent
+
+edges:
+  - id: mdflow_1
+    source: start_master_dispatch
+    target: stage_decision_match
+  - id: mdflow_2
+    source: stage_decision_match
+    target: gateway_decision_route
+  - id: mdflow_3_clarify
+    source: gateway_decision_route
+    target: stage_clarify_goal
+    condition: NEEDS_CLARIFICATION
+  - id: mdflow_3_clarify_loop
+    source: stage_clarify_goal
+    target: stage_decision_match
+  - id: mdflow_3_build_wf
+    source: gateway_decision_route
+    target: stage_build_missing_workflow
+    condition: BUILD_WORKFLOW
+  - id: mdflow_3_build_wf_done
+    source: stage_build_missing_workflow
+    target: end_master_dispatch
+  - id: mdflow_3_match
+    source: gateway_decision_route
+    target: stage_preflight_check
+    condition: MATCH
+  - id: mdflow_3_complete
+    source: gateway_decision_route
+    target: end_master_dispatch
+    condition: COMPLETE
+  - id: mdflow_4
+    source: stage_preflight_check
+    target: gateway_preflight_route
+  - id: mdflow_5_build_tools
+    source: gateway_preflight_route
+    target: stage_build_missing_tools
+    condition: BUILD_TOOLS
+  - id: mdflow_5_build_tools_done
+    source: stage_build_missing_tools
+    target: end_master_dispatch
+  - id: mdflow_5_ready
+    source: gateway_preflight_route
+    target: stage_execute_target_workflow
+    condition: READY
+  - id: mdflow_5_complete
+    source: gateway_preflight_route
+    target: end_master_dispatch
+    condition: COMPLETE
+  - id: mdflow_6
+    source: stage_execute_target_workflow
+    target: end_master_dispatch

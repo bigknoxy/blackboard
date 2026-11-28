@@ -436,6 +436,8 @@ class WorkflowEngine:
             "CallActivity": "bpmn:callActivity",
             "ClarificationTask": "bpmn:userTask",
             "ToolRegistrationTask": "bpmn:serviceTask",
+            "DecisionTask": "bpmn:serviceTask",
+            "PreflightTask": "bpmn:serviceTask",
             "UserTask": "bpmn:userTask",
             "ParallelGateway": "bpmn:parallelGateway",
             "ExclusiveGateway": "bpmn:exclusiveGateway",
@@ -479,6 +481,8 @@ class WorkflowEngine:
                 "VerificationTask",
                 "ClarificationTask",
                 "ToolRegistrationTask",
+                "DecisionTask",
+                "PreflightTask",
             ):
                 node_type_attr = f' bb:nodeType="{ntype}"'
             call_attr = ""
@@ -651,6 +655,8 @@ class WorkflowEngine:
             "VerificationTask",
             "ClarificationTask",
             "ToolRegistrationTask",
+            "DecisionTask",
+            "PreflightTask",
         }
 
         for elem in root.iter():
@@ -1066,6 +1072,11 @@ class WorkflowEngine:
             or node.get("target_workflow_id")
             or ""
         ).strip()
+        if called_workflow_id.startswith("{{") and called_workflow_id.endswith("}}"):
+            ctx_key = called_workflow_id[2:-2].strip()
+            called_workflow_id = str(context.get(ctx_key) or "").strip()
+        elif not called_workflow_id and context.get("target_workflow_id"):
+            called_workflow_id = str(context.get("target_workflow_id") or "").strip()
         if not called_workflow_id:
             message = f"CallActivity '{node_id}' does not declare a workflow_id."
             await self._fail_workflow_run(
@@ -1518,6 +1529,166 @@ class WorkflowEngine:
         )
         return run
 
+    async def _activate_decision_task(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        node: Dict[str, Any],
+    ) -> None:
+        """Deterministic-first Workflow Registry matcher backed by DecisionEngine."""
+        from app.decision_engine import decision_engine
+        from app.models import MCPToolModel
+
+        node_id = str(node.get("id") or "")
+        context = dict(run.context or {})
+        base_goal = str(context.get("goal") or context.get("initial_prompt") or "").strip()
+        clarification_answers = context.get("clarification_answers")
+        if isinstance(clarification_answers, dict) and clarification_answers:
+            answers_text = "; ".join(
+                f"{k}={v}" for k, v in clarification_answers.items() if str(v).strip()
+            )
+            effective_goal = f"{base_goal} (clarification: {answers_text})".strip()
+        else:
+            effective_goal = base_goal
+
+        excluded_meta = {
+            "master_dispatch_pipeline",
+            "tool_builder_pipeline",
+            "meta_workflow_architect",
+            workflow.id,
+        }
+        wf_rows = (await session.execute(select(WorkflowModel))).scalars().all()
+        candidate_workflows = [
+            wf for wf in wf_rows if wf.id not in excluded_meta
+        ]
+        tool_rows = (await session.execute(select(MCPToolModel))).scalars().all()
+
+        match_result = await decision_engine.match_workflow_or_gap(
+            goal=effective_goal,
+            workflows=candidate_workflows,
+            tools=tool_rows,
+        )
+        status = str(match_result.get("status") or "NO_MATCH").upper()
+        matched_wf_id = match_result.get("workflow_id")
+        allow_clarification = bool(context.get("allow_clarification", True))
+        allow_auto_build = bool(context.get("allow_auto_build", True))
+        already_clarified = bool(context.get("clarification_answered", False))
+
+        context["dispatch_decision"] = match_result
+        if matched_wf_id:
+            context["target_workflow_id"] = str(matched_wf_id)
+
+        if status == "NEEDS_CLARIFICATION" and allow_clarification and not already_clarified:
+            verdict = "NEEDS_CLARIFICATION"
+            context["action_taken"] = "AWAITING_CLARIFICATION"
+        elif status == "MATCH" and matched_wf_id:
+            verdict = "MATCH"
+            context["action_taken"] = "MATCHED_WORKFLOW"
+        elif status == "NO_MATCH" and allow_auto_build:
+            verdict = "BUILD_WORKFLOW"
+            context["action_taken"] = "BUILD_MISSING_WORKFLOW"
+        else:
+            verdict = "COMPLETE"
+            context["action_taken"] = (
+                "NO_MATCH_AUTO_BUILD_DISABLED"
+                if status == "NO_MATCH"
+                else "CLARIFICATION_DISABLED_OR_EXHAUSTED"
+            )
+
+        context["last_verdict"] = verdict
+        run.context = context
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-{node_id}",
+                agent_id="decision-engine",
+                entry_type="test_result",
+                content=(
+                    f"🧭 Master Dispatch Decision: status={status}, "
+                    f"workflow_id={matched_wf_id}, verdict={verdict}, "
+                    f"provider={match_result.get('provider', 'deterministic')}"
+                ),
+                metadata_={
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "decision": match_result,
+                    "verdict": verdict,
+                },
+            )
+        )
+        await session.flush()
+        await self.advance_from_node(
+            session, workflow, run, node_id, branch_outcome=verdict
+        )
+
+    async def _activate_preflight_task(
+        self,
+        session: AsyncSession,
+        workflow: WorkflowModel,
+        run: WorkflowRunModel,
+        node: Dict[str, Any],
+    ) -> None:
+        """Zero-LLM deterministic Tools Registry & Agent RBAC preflight check."""
+        node_id = str(node.get("id") or "")
+        context = dict(run.context or {})
+        target_wf_id = str(
+            context.get("target_workflow_id")
+            or (context.get("dispatch_decision") or {}).get("workflow_id")
+            or ""
+        ).strip()
+        required_caps = context.get("required_capabilities")
+        if not isinstance(required_caps, list):
+            required_caps = None
+
+        preflight = await self.preflight_check_workflow(
+            session,
+            target_wf_id,
+            required_capabilities=required_caps,
+        )
+        context["dispatch_preflight"] = preflight
+        allow_auto_build = bool(context.get("allow_auto_build", True))
+        missing_tools = list(preflight.get("missing_tools") or [])
+
+        if missing_tools and allow_auto_build:
+            verdict = "BUILD_TOOLS"
+            context["action_taken"] = "BUILD_MISSING_TOOLS"
+            context["missing_tools"] = missing_tools
+        elif preflight.get("ready") or (
+            preflight.get("workflow_exists") and not missing_tools
+        ):
+            verdict = "READY"
+            context["action_taken"] = "DISPATCHED_WORKFLOW"
+        else:
+            verdict = "COMPLETE"
+            context["action_taken"] = "PREFLIGHT_BLOCKED"
+
+        context["last_verdict"] = verdict
+        run.context = context
+        session.add(
+            BlackboardEntryModel(
+                workflow_id=workflow.id,
+                task_id=f"run-{run.id}-{node_id}",
+                agent_id="workflow-engine",
+                entry_type="test_result" if verdict == "READY" else "critique",
+                content=(
+                    f"🛡️ Deterministic Preflight for '{target_wf_id}': "
+                    f"ready={preflight.get('ready')}, missing_tools={missing_tools}, "
+                    f"verdict={verdict}"
+                ),
+                metadata_={
+                    "run_id": str(run.id),
+                    "node_id": node_id,
+                    "preflight": preflight,
+                    "verdict": verdict,
+                },
+            )
+        )
+        await session.flush()
+        await self.advance_from_node(
+            session, workflow, run, node_id, branch_outcome=verdict
+        )
+
     async def _activate_tool_registration(
         self,
         session: AsyncSession,
@@ -1811,6 +1982,14 @@ class WorkflowEngine:
             await self._activate_tool_registration(
                 session, workflow, run, node
             )
+            return
+
+        if ntype == "DecisionTask":
+            await self._activate_decision_task(session, workflow, run, node)
+            return
+
+        if ntype == "PreflightTask":
+            await self._activate_preflight_task(session, workflow, run, node)
             return
 
         if ntype == "UserTask":
