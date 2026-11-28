@@ -456,4 +456,60 @@ class ApprovalPolicyModel(Base):
     )
 
 
+class DispatchRecordModel(Base):
+    """Append-only ledger of Master Dispatch decisions, gaps, and outcomes for overnight Dreaming."""
+
+    __tablename__ = "dispatch_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    run_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
+    decision_status: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="PENDING", index=True
+    )  # MATCH | NO_MATCH | NEEDS_CLARIFICATION | FAST_PATH | PENDING
+    decision_provider: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+    decision_confidence: Mapped[Optional[float]] = mapped_column(
+        Float, nullable=True
+    )
+    decision_latency_ms: Mapped[Optional[float]] = mapped_column(
+        Float, nullable=True
+    )
+    matched_workflow_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    missing_tools: Mapped[List[str]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    rbac_gaps: Mapped[List[Dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    clarification_qa: Mapped[List[Dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    child_build_runs: Mapped[List[Dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    target_run_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    final_outcome: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="PENDING", index=True
+    )  # PENDING | COMPLETED | FAILED | REWORK_HEAVY | CANCELLED
+    rework_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
 

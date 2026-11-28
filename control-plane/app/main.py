@@ -44,6 +44,7 @@ from app.models import (
     BlackboardEdgeModel,
     BlackboardEntryModel,
     BlackboardNodeModel,
+    DispatchRecordModel,
     HITLTicketModel,
     MCPToolModel,
     OptimizationRunModel,
@@ -1239,6 +1240,48 @@ async def dispatch_goal(
         preflight=ctx.get("dispatch_preflight"),
         clarification_questions=list(ctx.get("clarification_questions") or []),
     )
+
+
+@app.get("/api/v1/dispatch/records")
+async def list_dispatch_records(
+    limit: int = Query(default=50, ge=1, le=200),
+    decision_status: Optional[str] = Query(default=None),
+    final_outcome: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+) -> List[Dict[str, Any]]:
+    """Inspect append-only Master Dispatch ledger records."""
+    stmt = (
+        select(DispatchRecordModel)
+        .order_by(desc(DispatchRecordModel.created_at))
+        .limit(limit)
+    )
+    if decision_status:
+        stmt = stmt.where(DispatchRecordModel.decision_status == decision_status)
+    if final_outcome:
+        stmt = stmt.where(DispatchRecordModel.final_outcome == final_outcome)
+    rows = (await session.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(row.id),
+            "run_id": row.run_id,
+            "goal": row.goal,
+            "decision_status": row.decision_status,
+            "decision_provider": row.decision_provider,
+            "decision_confidence": row.decision_confidence,
+            "decision_latency_ms": row.decision_latency_ms,
+            "matched_workflow_id": row.matched_workflow_id,
+            "missing_tools": list(row.missing_tools or []),
+            "rbac_gaps": list(row.rbac_gaps or []),
+            "clarification_qa": list(row.clarification_qa or []),
+            "child_build_runs": list(row.child_build_runs or []),
+            "target_run_id": row.target_run_id,
+            "final_outcome": row.final_outcome,
+            "rework_count": int(row.rework_count or 0),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        }
+        for row in rows
+    ]
 
 
 # ==============================================================================
@@ -2628,9 +2671,11 @@ async def run_memory_dream_pass(
     request: Request,
     agent_id: Optional[str] = Query(default=None),
     dry_run: bool = Query(default=False),
+    include_dispatch_analysis: bool = Query(default=True),
+    since_hours: int = Query(default=24, ge=1, le=720),
     session: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Trigger an offline copy-on-write Memory Dreaming consolidation pass."""
+    """Trigger an offline copy-on-write Memory Dreaming consolidation & dispatch-analysis pass."""
     from app.dreaming import memory_dreaming_worker
 
     body: Dict[str, Any] = {}
@@ -2643,9 +2688,42 @@ async def run_memory_dream_pass(
 
     effective_agent_id = body.get("agent_id", agent_id)
     effective_dry_run = bool(body.get("dry_run", dry_run))
-    return await memory_dreaming_worker.run_dream_pass(
-        session, agent_id=effective_agent_id, dry_run=effective_dry_run
+    effective_dispatch = bool(
+        body.get("include_dispatch_analysis", include_dispatch_analysis)
     )
+    effective_hours = int(body.get("since_hours", since_hours))
+    return await memory_dreaming_worker.run_dream_pass(
+        session,
+        agent_id=effective_agent_id,
+        dry_run=effective_dry_run,
+        include_dispatch_analysis=effective_dispatch,
+        since_hours=effective_hours,
+    )
+
+
+@app.get("/api/v1/memory/dream/proposals")
+async def list_dream_proposals(
+    limit: int = Query(default=20, ge=1, le=100),
+    session: AsyncSession = Depends(get_db),
+) -> List[Dict[str, Any]]:
+    """List copy-on-write overnight Dream improvement proposals."""
+    stmt = (
+        select(BlackboardEntryModel)
+        .where(BlackboardEntryModel.entry_type == "dream_proposal")
+        .order_by(desc(BlackboardEntryModel.created_at))
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(row.id),
+            "workflow_id": row.workflow_id,
+            "content": row.content,
+            "metadata": row.metadata_ or {},
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
 
 
 @app.get("/api/v1/memory/index/{agent_id}")
