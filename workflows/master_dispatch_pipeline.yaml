@@ -52,6 +52,10 @@ nodes:
     name: Build Missing Workflow (Meta-Architect)
     type: CallActivity
     workflow_id: meta_workflow_architect
+    input_mapping:
+      goal: goal
+      clarification_answers: clarification_answers
+      initial_prompt: initial_prompt
     prompt_template: >
       Synthesize a validated workflow matching the operator's goal and register it
       through security audit and HITL sign-off.
@@ -71,6 +75,10 @@ nodes:
     name: Build Missing Tools (Tool Builder)
     type: CallActivity
     workflow_id: tool_builder_pipeline
+    input_mapping:
+      goal: goal
+      clarification_answers: clarification_answers
+      initial_prompt: initial_prompt
     prompt_template: >
       Build, verify, security-audit, and register missing MCP tools required by the
       matched workflow.
@@ -79,6 +87,10 @@ nodes:
     name: Execute Target Workflow
     type: CallActivity
     workflow_id: "{{target_workflow_id}}"
+    input_mapping:
+      goal: goal
+      clarification_answers: clarification_answers
+      initial_prompt: initial_prompt
     prompt_template: >
       Execute the matched or newly synthesized target workflow for the operator's goal.
 
