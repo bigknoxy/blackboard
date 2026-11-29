@@ -248,4 +248,17 @@ export const api = {
         ? `/optimizer/runs?agent_id=${encodeURIComponent(agentId)}`
         : "/optimizer/runs"
     ),
+
+  // Master Dispatch, Clarification, and Dreaming (Issue #38)
+  dispatchGoal: (payload) =>
+    request("/dispatch", { method: "POST", body: JSON.stringify(payload) }),
+  listDispatchRecords: () => request("/dispatch/records"),
+  clarifyWorkflowRun: (runId, answer) =>
+    request(`/workflows/runs/${encodeURIComponent(runId)}/clarify`, {
+      method: "POST",
+      body: JSON.stringify({ answer }),
+    }),
+  triggerDreamPass: (payload = {}) =>
+    request("/memory/dream", { method: "POST", body: JSON.stringify(payload || {}) }),
+  listDreamProposals: () => request("/memory/dream/proposals"),
 };

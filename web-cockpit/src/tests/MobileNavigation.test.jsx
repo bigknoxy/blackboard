@@ -57,35 +57,28 @@ describe("MobileNavigation - Responsive Shell & Bottom Navigation Bar", () => {
     expect(bottomNav).toBeDefined();
 
     const boardBtn = screen.getByTestId("mobile-nav-board");
-    const agentsBtn = screen.getByTestId("mobile-nav-agents");
     const approvalsBtn = screen.getByTestId("mobile-nav-approvals");
-    const conciergeBtn = screen.getByTestId("mobile-nav-concierge");
-    const moreBtn = screen.getByTestId("mobile-nav-more");
+    const chatBtn = screen.getByTestId("mobile-nav-chat");
+    const systemBtn = screen.getByTestId("mobile-nav-system");
 
     expect(boardBtn.textContent).toContain("Board");
-    expect(agentsBtn.textContent).toContain("Agents");
     expect(approvalsBtn.textContent).toContain("Approvals");
-    expect(conciergeBtn.textContent).toContain("Concierge");
-    expect(moreBtn.textContent).toContain("More");
+    expect(chatBtn.textContent).toContain("Chat");
+    expect(systemBtn.textContent).toContain("System");
 
     // Verify 44x44px minimum touch target classes
     expect(boardBtn.className).toContain("min-h-[44px]");
-    expect(agentsBtn.className).toContain("min-h-[44px]");
     expect(approvalsBtn.className).toContain("min-h-[44px]");
-    expect(moreBtn.className).toContain("min-h-[44px]");
+    expect(chatBtn.className).toContain("min-h-[44px]");
+    expect(systemBtn.className).toContain("min-h-[44px]");
 
-    // Switch mobile tabs via bottom bar: test switching to agents
-    fireEvent.click(agentsBtn);
+    // Switch mobile tabs via bottom bar: test switching to system (agents default)
+    fireEvent.click(systemBtn);
     expect(screen.getByTestId("agent-manager-view")).toBeDefined();
 
-    // Open More drawer
-    fireEvent.click(moreBtn);
-    expect(screen.getByTestId("mobile-more-drawer")).toBeDefined();
-
-    // In More drawer, click Skills & Tools
-    const toolsDrawerItem = screen.getByTestId("more-item-tools");
-    expect(toolsDrawerItem.textContent).toContain("Skills & Tools");
-    fireEvent.click(toolsDrawerItem);
+    // Switch to tools subtab
+    const toolsSubtab = screen.getByTestId("system-subtab-tools");
+    fireEvent.click(toolsSubtab);
     expect(screen.getByTestId("tools-registry-container")).toBeDefined();
   });
 });
