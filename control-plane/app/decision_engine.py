@@ -715,11 +715,11 @@ class DecisionEngine:
         if await redis_client.get(cooldown_key):
             return None
         criteria = {
-            "trigger_workflow": "Run or start a multi-agent workflow pipeline.",
+            "trigger_workflow": "Explicitly run or start a background multi-agent workflow pipeline (NOT interactive chat, interviews, or brainstorming).",
             "inspect_state": "Inspect platform status, blackboard, backlog, agents, or pending approvals.",
             "memory_op": "Remember, recall, or search durable stored memories.",
             "tool_exec": "Execute a supported shell command, web search, or weather lookup.",
-            "chat": "General chat, greeting, or explanation.",
+            "chat": "General chat, greeting, explanation, brainstorming, interactive interviews, asking questions one at a time, or when the user asks to answer conversationally.",
         }
         workflow_choices = {
             workflow_id: (
@@ -878,6 +878,10 @@ class DecisionEngine:
                     "intent, workflow_id, and confidence.\n"
                     f"Valid intents: {', '.join(DECISION_INTENTS)}\n"
                     f"Workflow criteria: {json.dumps(workflow_criteria, sort_keys=True)}\n"
+                    "Use trigger_workflow ONLY when the user wants to launch a background multi-agent "
+                    "workflow pipeline. Use chat for brainstorming, interactive interviews, asking "
+                    "questions one at a time, general planning discussions, or when the user asks to "
+                    "answer conversationally.\n"
                     "Use workflow_id only for trigger_workflow and only when its description "
                     "matches the request."
                 )
