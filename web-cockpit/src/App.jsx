@@ -229,8 +229,8 @@ export default function App() {
             />
           </div>
 
-          {/* 5 Primary Tabs */}
-          <nav className="hidden sm:flex items-center gap-1.5">
+          {/* 5 Primary Tabs (desktop only) */}
+          <nav className="hidden lg:flex items-center gap-1.5">
             <button data-testid="desktop-nav-chat" className={navBtnClass(desktopTab === "chat")} onClick={() => setDesktopTab("chat")}>
               Chat
             </button>
@@ -266,22 +266,9 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile tab bar inside header for small screens */}
-        <div className="sm:hidden px-2 pb-2 flex items-center gap-1 overflow-x-auto no-scrollbar">
-          {["chat", "workflows", "board", "approvals", "system"].map((t) => (
-            <button
-              key={t}
-              data-testid={`mobile-header-nav-${t}`}
-              className={navBtnClass(mobilePanel === t)}
-              onClick={() => setMobilePanel(t)}
-            >
-              {t.charAt(0).toUpperCase() + t.slice(1)}
-            </button>
-          ))}
-        </div>
       </header>
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 pb-32 pb-28 lg:pb-6">
         {/* DESKTOP */}
         <div className="hidden lg:block">
           {desktopTab === "chat" && (
@@ -333,9 +320,10 @@ export default function App() {
 
           {desktopTab === "workflows" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 flex flex-wrap items-center gap-3">
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 flex flex-wrap items-center gap-3">
                 <select
                   aria-label="Select Workflow"
+                  data-testid="workflow-tab-selector"
                   value={selectedWorkflowId}
                   onChange={(e) => setSelectedWorkflowId(e.target.value)}
                   className="min-h-[44px] bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
@@ -346,6 +334,12 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 text-xs font-semibold">
+                  {currentWorkflow?.state_graph?.nodes?.length || 0} nodes
+                </span>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs">
+                  Preflight: Ready
+                </span>
                 <button
                   type="button"
                   onClick={() => api.triggerWorkflowRun && api.triggerWorkflowRun(currentWorkflow?.id || selectedWorkflowId, "")}
@@ -353,11 +347,12 @@ export default function App() {
                 >
                   Run
                 </button>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs">
-                  Preflight: Ready
-                </span>
                 <button
                   type="button"
+                  onClick={() => {
+                    setHomePrefillPrompt("Create a new workflow that...");
+                    setDesktopTab("chat");
+                  }}
                   className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-semibold"
                 >
                   + New Workflow
@@ -453,14 +448,46 @@ export default function App() {
             </div>
           )}
           {mobilePanel === "workflows" && (
-            <BpmnEditor
-              workflow={currentWorkflow}
-              onWorkflowUpdated={refreshAll}
-              onWorkflowTriggered={() => {
-                refreshAll();
-                setMobilePanel("board");
-              }}
-            />
+            <div className="space-y-3">
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Select Workflow"
+                  value={selectedWorkflowId}
+                  onChange={(e) => setSelectedWorkflowId(e.target.value)}
+                  className="min-h-[44px] bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                >
+                  {workflows.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.id})
+                    </option>
+                  ))}
+                </select>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 text-xs font-semibold">
+                  {currentWorkflow?.state_graph?.nodes?.length || 0} nodes
+                </span>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs">
+                  Preflight: Ready
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHomePrefillPrompt("Create a new workflow that...");
+                    setMobilePanel("chat");
+                  }}
+                  className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-semibold"
+                >
+                  + New Workflow
+                </button>
+              </div>
+              <BpmnEditor
+                workflow={currentWorkflow}
+                onWorkflowUpdated={refreshAll}
+                onWorkflowTriggered={() => {
+                  refreshAll();
+                  setMobilePanel("board");
+                }}
+              />
+            </div>
           )}
           {mobilePanel === "board" && (
             <BlackboardFeed

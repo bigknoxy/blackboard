@@ -135,7 +135,7 @@ describe("CockpitHome - Conversational Cockpit Home Landing Surface", () => {
     expect(onNavigateMock).toHaveBeenCalledWith("approvals");
   });
 
-  it("renders live activity sidebar with recent blackboard entries and open board button", () => {
+  it("renders centered chat without the old live activity sidebar", () => {
     const onNavigateMock = vi.fn();
 
     render(
@@ -152,13 +152,6 @@ describe("CockpitHome - Conversational Cockpit Home Landing Surface", () => {
       />
     );
 
-    const sidebar = screen.getByTestId("home-live-feed-sidebar");
-    expect(sidebar).toBeDefined();
-    expect(sidebar.textContent).toContain("#spec");
-    expect(sidebar.textContent).toContain("Architecture draft v1");
-
-    const openBoardBtn = screen.getByTestId("home-open-board-btn");
-    fireEvent.click(openBoardBtn);
-    expect(onNavigateMock).toHaveBeenCalledWith("board");
+    expect(screen.queryByTestId("home-live-feed-sidebar")).toBeNull();
   });
 });
