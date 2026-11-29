@@ -1851,10 +1851,11 @@ async def decide_hitl_ticket(
                         "tool_result": other_result,
                     }
                 )
-                try:
-                    continuation_engine.schedule_ticket_resolved(other.id)
-                except Exception:
-                    pass
+                if (other.tool_arguments or {}).get("_continuation"):
+                    try:
+                        await continuation_engine.handle_ticket_resolved(session, other.id)
+                    except Exception:
+                        pass
 
     await workflow_engine._publish_event(
         {
@@ -1868,10 +1869,11 @@ async def decide_hitl_ticket(
             "tool_result": tool_result,
         }
     )
-    try:
-        continuation_engine.schedule_ticket_resolved(ticket.id)
-    except Exception:
-        pass
+    if (ticket.tool_arguments or {}).get("_continuation"):
+        try:
+            await continuation_engine.handle_ticket_resolved(session, ticket.id)
+        except Exception:
+            pass
     return ticket
 
 

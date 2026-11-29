@@ -472,12 +472,13 @@ class TelegramChannel(BaseChannel):
         ]
         await self._edit_message_text(chat_id, message_id, updated_text, reply_markup={"inline_keyboard": resolved_keyboard})
 
-        try:
-            from app.continuation import continuation_engine
+        if (ticket.tool_arguments or {}).get("_continuation"):
+            try:
+                from app.continuation import continuation_engine
 
-            continuation_engine.schedule_ticket_resolved(ticket.id)
-        except Exception:
-            pass
+                await continuation_engine.handle_ticket_resolved(session, ticket.id)
+            except Exception:
+                pass
 
         return {
             "status": "RESOLVED",
