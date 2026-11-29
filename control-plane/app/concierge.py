@@ -331,6 +331,57 @@ class ConciergeAdminAgent:
         self._last_origin_channel: str = "cockpit"
         self._last_origin_chat_id: Optional[str] = None
 
+    CLARIFICATION_PROMPT_MARKER = "did you want me to start a workflow"
+
+    @staticmethod
+    def _is_explicit_conversational_request(message: str) -> bool:
+        """Return True when the operator explicitly asks for conversation or interactive Q&A."""
+        lowered = " ".join((message or "").strip().lower().split())
+        if not lowered:
+            return False
+        if re.match(r"^(?:conversation(?:ally)?|just\s+(?:chat|answer|talk)|chat\b|no\s+workflow\b)", lowered):
+            return True
+        interactive_markers = (
+            "answer conversationally",
+            "just conversation",
+            "just chat",
+            "no workflow",
+            "don't start a workflow",
+            "do not start a workflow",
+            "interview me",
+            "one question at a time",
+            "ask me one question",
+            "ask me questions",
+            "brainstorm with me",
+            "let's talk through",
+            "walk me through",
+        )
+        return any(marker in lowered for marker in interactive_markers)
+
+    @classmethod
+    def _last_assistant_asked_workflow_clarification(
+        cls, history: Optional[List[Dict[str, Any]]]
+    ) -> bool:
+        if not history:
+            return False
+        last_assistant = next(
+            (str(h.get("content", "")) for h in reversed(history) if h.get("role") == "assistant"),
+            "",
+        )
+        return cls.CLARIFICATION_PROMPT_MARKER in last_assistant.lower()
+
+    @staticmethod
+    def _extract_clarification_workflow_choice(
+        message: str, available_wfs: List[str]
+    ) -> Optional[str]:
+        lowered = " ".join((message or "").strip().lower().split())
+        if not lowered:
+            return None
+        for wf_id in available_wfs:
+            if wf_id.lower() in lowered:
+                return wf_id
+        return None
+
     def invalidate_state_cache(self) -> None:
         """Atomic invalidation of in-memory state snapshot cache."""
         self._state_cache.clear()
@@ -386,8 +437,22 @@ class ConciergeAdminAgent:
             await session.commit()
 
         rules = classify_legacy_rules(msg)
+        explicit_conversational = (
+            self._is_explicit_conversational_request(msg)
+            and not rules.has_explicit_operator_command
+        )
+        after_workflow_clarification = self._last_assistant_asked_workflow_clarification(
+            req.history
+        )
         decision: Optional[Dict[str, Any]] = None
-        if not rules.has_explicit_operator_command and len(msg) > 2:
+        if explicit_conversational:
+            decision = {
+                "intent": "chat",
+                "workflow_id": None,
+                "confidence": 1.0,
+                "provider": "conversational_override",
+            }
+        elif not rules.has_explicit_operator_command and len(msg) > 2:
             workflow_rows = (await session.execute(select(WorkflowModel))).scalars().all()
             available_workflows = [
                 {
@@ -397,10 +462,22 @@ class ConciergeAdminAgent:
                 }
                 for workflow in workflow_rows
             ]
-            try:
-                decision = await self._classify_intent(msg, available_workflows)
-            except Exception as exc:
-                logger.warning("DecisionEngine routing failed; using legacy fallback: %s", exc)
+            if after_workflow_clarification:
+                chosen_wf = self._extract_clarification_workflow_choice(
+                    msg, [w["id"] for w in available_workflows]
+                )
+                if chosen_wf:
+                    decision = {
+                        "intent": "trigger_workflow",
+                        "workflow_id": chosen_wf,
+                        "confidence": 1.0,
+                        "provider": "clarification_reply",
+                    }
+            if decision is None:
+                try:
+                    decision = await self._classify_intent(msg, available_workflows)
+                except Exception as exc:
+                    logger.warning("DecisionEngine routing failed; using legacy fallback: %s", exc)
 
         decision_confidence = float((decision or {}).get("confidence", 0.0))
         semantic_routing_active = (
@@ -454,6 +531,8 @@ class ConciergeAdminAgent:
             and (decision or {}).get("intent") == "trigger_workflow"
             and not (decision or {}).get("workflow_id")
             and not rules.has_explicit_operator_command
+            and not explicit_conversational
+            and not after_workflow_clarification
         )
         if (explicit_master_dispatch or unmatched_workflow_intent) and not tool_calls_executed:
             master_wf = await session.get(WorkflowModel, "master_dispatch_pipeline")
@@ -1250,8 +1329,14 @@ class ConciergeAdminAgent:
                 decision = await self._classify_intent(msg, available_wf_objs)
             d_intent = decision.get("intent", "chat")
             d_conf = float(decision.get("confidence", 0.0))
-            if d_intent == "trigger_workflow":
-                if d_conf >= CLASSIFIER_CONFIDENCE_HIGH:
+            if d_intent == "trigger_workflow" and not explicit_conversational:
+                explicit_clarification_choice = (
+                    after_workflow_clarification
+                    and decision.get("provider") == "clarification_reply"
+                )
+                if d_conf >= CLASSIFIER_CONFIDENCE_HIGH and (
+                    not after_workflow_clarification or explicit_clarification_choice
+                ):
                     target_wf = (
                         decision.get("workflow_id")
                         or ("research_plan_verify_pipeline" if "research_plan_verify_pipeline" in available_wfs else None)
@@ -1260,8 +1345,16 @@ class ConciergeAdminAgent:
                     )
                     wf_obj = await session.get(WorkflowModel, target_wf)
                     if wf_obj:
+                        run_prompt = msg
+                        if explicit_clarification_choice and req.history:
+                            prev_user_msg = next(
+                                (str(h.get("content", "")).strip() for h in reversed(req.history) if h.get("role") == "user"),
+                                "",
+                            )
+                            if prev_user_msg and len(msg) <= len(target_wf) + 25:
+                                run_prompt = prev_user_msg
                         run = await workflow_engine.start_workflow_run(
-                            session, wf_obj, initial_prompt=msg
+                            session, wf_obj, initial_prompt=run_prompt
                         )
                         tool_calls_executed.append(
                             {
@@ -1273,7 +1366,7 @@ class ConciergeAdminAgent:
                                 "confidence": d_conf,
                             }
                         )
-                elif d_conf >= CLASSIFIER_CONFIDENCE_LOW:
+                elif d_conf >= CLASSIFIER_CONFIDENCE_LOW and not after_workflow_clarification:
                     wf_choices = ", ".join(f"`{w}`" for w in available_wfs[:4]) or "`code_review_pipeline`"
                     tool_calls_executed.append(
                         {
@@ -1285,7 +1378,7 @@ class ConciergeAdminAgent:
                     return ConciergeChatResponse(
                         reply=f"Did you want me to start a workflow ({wf_choices}), or just answer conversationally?",
                         tool_calls_executed=tool_calls_executed,
-                        system_state_summary=state_snapshot,
+                        state_snapshot=state_snapshot,
                     )
             elif d_intent == "inspect_state" and d_conf >= CLASSIFIER_CONFIDENCE_HIGH:
                 bb_obs = await self._execute_concierge_tool(
@@ -1344,7 +1437,7 @@ class ConciergeAdminAgent:
                     f"I'll notify you on HITL gates and when it completes."
                 ),
                 tool_calls_executed=tool_calls_executed,
-                system_state_summary=state_snapshot,
+                state_snapshot=state_snapshot,
             )
 
         # Attempt LLM synthesis via LAN Ollama/llama.cpp if reachable; otherwise synthesize rich admin report

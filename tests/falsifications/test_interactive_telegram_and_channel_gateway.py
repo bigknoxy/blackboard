@@ -1412,6 +1412,118 @@ async def test_falsifier_17_telegram_update_error_fallback_and_polling_warnings(
     )
 
 
+@pytest.mark.asyncio
+async def test_falsifier_17_no_workflow_clarification_loop_and_conversational_override(db_session):
+    """Falsifier 17.18: Prevent infinite workflow clarification loops and honor explicit conversational / interactive requests."""
+    from unittest.mock import AsyncMock
+    from app.concierge import concierge_agent
+    from app.models import WorkflowModel
+    from app.schemas import ConciergeChatRequest
+
+    if not await db_session.get(WorkflowModel, "research_plan_verify_pipeline"):
+        db_session.add(
+            WorkflowModel(
+                id="research_plan_verify_pipeline",
+                name="Research Plan Verify Pipeline",
+                state_graph={
+                    "nodes": [{"id": "s", "type": "StartEvent"}, {"id": "e", "type": "EndEvent"}],
+                    "edges": [{"id": "f1", "source": "s", "target": "e"}],
+                },
+                yaml_source="id: research_plan_verify_pipeline\nname: Research\nnodes: []\nedges: []\n",
+                bpmn_xml="<definitions/>",
+            )
+        )
+        await db_session.commit()
+
+    # 1. Explicit interactive/conversational request ("Interview me, asking only one question at a time")
+    #    MUST NOT trigger clarification or a workflow even if classifier would return trigger_workflow.
+    with patch.object(
+        concierge_agent,
+        "_classify_intent",
+        new=AsyncMock(return_value={"intent": "trigger_workflow", "workflow_id": "research_plan_verify_pipeline", "confidence": 0.62}),
+    ), patch.object(
+        concierge_agent,
+        "_try_ollama_chat_with_tools",
+        new=AsyncMock(return_value=("Question 1 of 3: What genre of Roblox game do you want to build?", [])),
+    ):
+        resp_interview = await concierge_agent.handle_chat(
+            db_session,
+            ConciergeChatRequest(
+                message="Let's create a plan. Interview me, asking only one question at a time, up to 3 max to get the info we need to create a plan for making a Roblox game",
+            ),
+        )
+        assert "Did you want me to start a workflow" not in resp_interview.reply
+        assert "Question 1 of 3" in resp_interview.reply
+        assert not any(t.get("tool") == "trigger_workflow" for t in resp_interview.tool_calls_executed)
+
+    # 2. Explicit "Conversation ..." prefix bypasses workflow routing even with high confidence
+    with patch.object(
+        concierge_agent,
+        "_classify_intent",
+        new=AsyncMock(return_value={"intent": "trigger_workflow", "workflow_id": "research_plan_verify_pipeline", "confidence": 0.95}),
+    ), patch.object(
+        concierge_agent,
+        "_try_ollama_chat_with_tools",
+        new=AsyncMock(return_value=("Sure, let's chat! Question 1: Who is your target audience?", [])),
+    ):
+        resp_conv = await concierge_agent.handle_chat(
+            db_session,
+            ConciergeChatRequest(
+                message="Conversation ... Let's create a plan for making a Roblox game",
+            ),
+        )
+        assert "Did you want me to start a workflow" not in resp_conv.reply
+        assert "Question 1" in resp_conv.reply
+        assert not any(t.get("tool") == "trigger_workflow" for t in resp_conv.tool_calls_executed)
+
+    # 3. Anti-loop guard: if the previous assistant turn already asked the workflow clarification question,
+    #    a follow-up that doesn't pick a workflow MUST NOT re-ask the clarification question.
+    prior_history = [
+        {"role": "user", "content": "I want to make a Roblox game"},
+        {
+            "role": "assistant",
+            "content": "Did you want me to start a workflow (`research_plan_verify_pipeline`, `code_review_pipeline`), or just answer conversationally?",
+        },
+    ]
+    with patch.object(
+        concierge_agent,
+        "_classify_intent",
+        new=AsyncMock(return_value={"intent": "trigger_workflow", "workflow_id": "research_plan_verify_pipeline", "confidence": 0.60}),
+    ), patch.object(
+        concierge_agent,
+        "_try_ollama_chat_with_tools",
+        new=AsyncMock(return_value=("Awesome! Let's brainstorm your Roblox game together.", [])),
+    ):
+        resp_followup = await concierge_agent.handle_chat(
+            db_session,
+            ConciergeChatRequest(
+                message="Let's just figure out the core gameplay loop first",
+                history=prior_history,
+            ),
+        )
+        assert "Did you want me to start a workflow" not in resp_followup.reply
+        assert "brainstorm" in resp_followup.reply.lower()
+
+    # 4. Positive clarification reply: selecting a workflow ID after clarification triggers it
+    #    with the original user goal from history.
+    with patch.object(
+        concierge_agent,
+        "_classify_intent",
+        new=AsyncMock(return_value={"intent": "chat", "workflow_id": None, "confidence": 0.50}),
+    ):
+        resp_pick = await concierge_agent.handle_chat(
+            db_session,
+            ConciergeChatRequest(
+                message="research_plan_verify_pipeline",
+                history=prior_history,
+            ),
+        )
+        trig = [t for t in resp_pick.tool_calls_executed if t.get("tool") == "trigger_workflow"]
+        assert len(trig) == 1
+        assert trig[0]["workflow_id"] == "research_plan_verify_pipeline"
+
+
+
 
 
 
