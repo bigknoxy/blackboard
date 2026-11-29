@@ -24,6 +24,7 @@ from sqlalchemy import delete, desc, func, select, String
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.concierge import compute_embedding, concierge_agent
+from app.continuation import continuation_engine
 from app.concierge_legacy_rules import (
     LEGACY_RULES_REDIS_KEY,
     legacy_rules_enabled_from_value,
@@ -537,6 +538,11 @@ async def seed_initial_state() -> None:
 async def lifespan(app: FastAPI):
     await init_db()
     await seed_initial_state()
+    try:
+        async with AsyncSessionLocal() as _sweep_session:
+            await continuation_engine.sweep_pending_continuations(_sweep_session)
+    except Exception as _exc:
+        logger.warning("Startup continuation sweep failed: %s", _exc)
     ws_manager._pubsub_task = asyncio.create_task(
         ws_manager.listen_redis_events()
     )
@@ -1845,6 +1851,10 @@ async def decide_hitl_ticket(
                         "tool_result": other_result,
                     }
                 )
+                try:
+                    continuation_engine.schedule_ticket_resolved(other.id)
+                except Exception:
+                    pass
 
     await workflow_engine._publish_event(
         {
@@ -1858,6 +1868,10 @@ async def decide_hitl_ticket(
             "tool_result": tool_result,
         }
     )
+    try:
+        continuation_engine.schedule_ticket_resolved(ticket.id)
+    except Exception:
+        pass
     return ticket
 
 

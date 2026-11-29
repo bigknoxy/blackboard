@@ -439,6 +439,8 @@ class ConciergeChatRequest(BaseModel):
     message: str
     workflow_id: Optional[str] = None
     history: List[Dict[str, str]] = Field(default_factory=list)
+    origin_channel: Optional[str] = "cockpit"
+    origin_chat_id: Optional[str] = None
 
 
 class ConciergeChatResponse(BaseModel):
