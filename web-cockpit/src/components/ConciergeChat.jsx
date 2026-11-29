@@ -48,6 +48,20 @@ export default function ConciergeChat({
   const chatEndRef = useRef(null);
 
   useEffect(() => {
+    function handleFollowup(e) {
+      const data = (e && e.detail) || {};
+      setMessages((prev) => {
+        if (data.ticket_id && prev.some((m) => m._ticketId === data.ticket_id)) {
+          return prev;
+        }
+        return [...prev, { role: "assistant", content: data.reply, _ticketId: data.ticket_id }];
+      });
+    }
+    window.addEventListener("blackboard:concierge-followup", handleFollowup);
+    return () => window.removeEventListener("blackboard:concierge-followup", handleFollowup);
+  }, []);
+
+  useEffect(() => {
     if (typeof chatEndRef.current?.scrollIntoView === "function") {
       chatEndRef.current.scrollIntoView({ behavior: "smooth" });
     }

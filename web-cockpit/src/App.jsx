@@ -81,6 +81,9 @@ export default function App() {
           try {
             const data = JSON.parse(evt.data);
             setLiveEvents((prev) => [data, ...prev.slice(0, 49)]);
+            if (data.event === "concierge.followup") {
+              window.dispatchEvent(new CustomEvent("blackboard:concierge-followup", { detail: data }));
+            }
             if (
               data.event &&
               (data.event.startsWith("blackboard.") ||

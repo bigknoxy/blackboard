@@ -472,6 +472,14 @@ class TelegramChannel(BaseChannel):
         ]
         await self._edit_message_text(chat_id, message_id, updated_text, reply_markup={"inline_keyboard": resolved_keyboard})
 
+        if (ticket.tool_arguments or {}).get("_continuation"):
+            try:
+                from app.continuation import continuation_engine
+
+                await continuation_engine.handle_ticket_resolved(session, ticket.id)
+            except Exception:
+                pass
+
         return {
             "status": "RESOLVED",
             "ticket_id": str(ticket.id),
@@ -938,6 +946,8 @@ class ChannelGateway:
                     message=concierge_input,
                     workflow_id="code_review_pipeline",
                     history=history,
+                    origin_channel="telegram",
+                    origin_chat_id=str(chat_id),
                 ),
             )
 

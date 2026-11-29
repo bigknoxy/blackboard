@@ -327,6 +327,9 @@ class ConciergeAdminAgent:
 
     def __init__(self) -> None:
         self._state_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._last_user_message: str = ""
+        self._last_origin_channel: str = "cockpit"
+        self._last_origin_chat_id: Optional[str] = None
 
     def invalidate_state_cache(self) -> None:
         """Atomic invalidation of in-memory state snapshot cache."""
@@ -337,6 +340,9 @@ class ConciergeAdminAgent:
     ) -> ConciergeChatResponse:
         msg = req.message.strip()
         lowered = msg.lower()
+        self._last_user_message = msg
+        self._last_origin_channel = req.origin_channel or "cockpit"
+        self._last_origin_chat_id = req.origin_chat_id
         tool_calls_executed: List[Dict[str, Any]] = []
 
         # Contextual confirmation resolution: e.g. "yes", "yes do it", "do it", "sure", "please"
@@ -1204,6 +1210,8 @@ class ConciergeAdminAgent:
                     bypass_approval=True,
                 ),
             )
+            if bash_resp.status in ("AWAITING_APPROVAL", "PENDING_APPROVAL") and getattr(bash_resp, "hitl_ticket_id", None):
+                await self._persist_continuation(session, bash_resp.hitl_ticket_id, cmd)
             tool_calls_executed.append({
                 "tool": "bash_executor",
                 "command": cmd,
@@ -1428,6 +1436,11 @@ class ConciergeAdminAgent:
                 msg, state_snapshot, tool_calls_executed
             )
 
+        if any(tc.get("status") in ("AWAITING_APPROVAL", "PENDING_APPROVAL") for tc in tool_calls_executed):
+            llm_reply = (
+                "⚠️ Tool queued for human approval. Concierge will automatically follow up "
+                "once approved or rejected."
+            )
         return ConciergeChatResponse(
             reply=llm_reply,
             tool_calls_executed=tool_calls_executed,
@@ -1499,13 +1512,15 @@ class ConciergeAdminAgent:
             # Use hitl_ticket_id (not ticket_id) per ToolInvokeResponse schema
             ticket = getattr(res, "hitl_ticket_id", None) or getattr(res, "ticket_id", None)
             if res.status == "AWAITING_APPROVAL" or res.status == "PENDING_APPROVAL":
+                if ticket:
+                    await self._persist_continuation(session, ticket, cmd)
                 return {
                     "tool": "bash_executor",
                     "command": cmd,
                     "status": res.status,
                     "result": res.result,
                     "hitl_ticket_id": str(ticket) if ticket else None,
-                    "message": f"⚠️ This command requires human approval. Ticket {ticket} has been queued in the HITL drawer. Use Telegram /approvals or the Cockpit HITL gate to approve.",
+                    "message": f"⚠️ This command requires human approval. Ticket {ticket} has been queued in the HITL drawer. Concierge will automatically follow up once approved or rejected.",
                 }
             return {
                 "tool": "bash_executor",
@@ -1728,17 +1743,50 @@ class ConciergeAdminAgent:
                         bypass_approval=False,
                     ),
                 )
+                ticket = getattr(res, "hitl_ticket_id", None) or getattr(res, "ticket_id", None)
+                if res.status in ("AWAITING_APPROVAL", "PENDING_APPROVAL") and ticket:
+                    await self._persist_continuation(session, ticket, self._last_user_message)
                 return {
                     "tool": tool_name,
                     "status": res.status,
                     "result": res.result,
-                    "hitl_ticket_id": getattr(res, "hitl_ticket_id", None) or getattr(res, "ticket_id", None),
+                    "hitl_ticket_id": ticket,
+                    "message": f"⚠️ {tool_name} requires human approval. Concierge will automatically follow up once approved or rejected." if ticket else None,
                 }
             return {
                 "tool": tool_name,
                 "status": "NOT_FOUND",
                 "message": f"Tool '{tool_name}' is not registered in MCP gateway.",
             }
+
+    async def _persist_continuation(
+        self,
+        session: AsyncSession,
+        ticket_id: Any,
+        user_message: Optional[str] = None,
+    ) -> None:
+        try:
+            from app.models import HITLTicketModel
+
+            tid = ticket_id if not isinstance(ticket_id, str) else uuid.UUID(str(ticket_id))
+            ticket = await session.get(HITLTicketModel, tid)
+            if not ticket:
+                return
+            args = dict(ticket.tool_arguments or {})
+            cont = {
+                "continuation_type": "concierge_followup",
+                "origin_channel": self._last_origin_channel or "cockpit",
+                "origin_chat_id": self._last_origin_chat_id,
+                "user_message": user_message or self._last_user_message or "",
+                "agent_id": "concierge-admin",
+                "continuation_depth": 0,
+                "continuation_status": "PENDING",
+            }
+            args["_continuation"] = cont
+            ticket.tool_arguments = args
+            await session.commit()
+        except Exception as exc:
+            logger.warning("Failed to persist continuation: %s", exc)
 
     async def _build_state_snapshot(
         self, session: AsyncSession, workflow_id: Optional[str] = None
