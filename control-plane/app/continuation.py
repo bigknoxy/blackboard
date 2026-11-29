@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import uuid
@@ -25,7 +26,9 @@ def utcnow() -> datetime:
 
 class ContinuationEngine:
     async def _acquire_lease(self, ticket_id: uuid.UUID) -> tuple:
-        redis_client = await get_redis()
+        redis_client = get_redis()
+        if inspect.isawaitable(redis_client):
+            redis_client = await redis_client
         worker_id = f"continuation-{uuid.uuid4().hex[:8]}"
         acquired = await redis_client.set(
             f"continuation:{ticket_id}:lease", worker_id, nx=True, ex=60
