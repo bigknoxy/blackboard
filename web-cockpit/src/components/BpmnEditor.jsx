@@ -3,6 +3,7 @@ import BpmnModeler from "bpmn-js/lib/Modeler";
 import "bpmn-js/dist/assets/diagram-js.css";
 import "bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css";
 import { api } from "../api";
+import { SurfaceCard, SegmentedControl } from "./ui/Primitives";
 
 export default function BpmnEditor({
   workflow,
@@ -118,8 +119,8 @@ export default function BpmnEditor({
   return (
     <div data-no-swipe="true" className="space-y-4 w-full max-w-full overflow-x-hidden">
       {/* Execution Trigger & View Mode Switcher */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 sm:p-4 space-y-3">
-        <div>
+      <SurfaceCard className="space-y-3">
+        <div className="min-w-0">
           <label className="block text-xs font-medium text-slate-400 mb-1">
             Pipeline Goal for{" "}
             <span className="text-indigo-400 font-mono">
@@ -130,42 +131,32 @@ export default function BpmnEditor({
             type="text"
             value={runPrompt}
             onChange={(e) => setRunPrompt(e.target.value)}
-            className="min-h-[44px] w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs sm:text-sm text-slate-100"
+            className="min-h-[44px] w-full max-w-full min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs sm:text-sm text-slate-100"
           />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              { id: "auto", label: "Responsive Auto" },
-              { id: "timeline", label: "Step-List / Timeline" },
-              { id: "canvas", label: "BPMN 2.0 Canvas" },
-              { id: "yaml", label: "YAML Source" },
-            ].map((mode) => (
-              <button
-                key={mode.id}
-                type="button"
-                onClick={() => setViewMode(mode.id)}
-                className={`min-h-[44px] min-w-[44px] px-3 py-2 rounded-lg text-xs font-semibold border transition ${
-                  viewMode === mode.id
-                    ? "bg-indigo-600 text-white border-indigo-500"
-                    : "bg-slate-950 text-slate-300 border-slate-800"
-                }`}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            ariaLabel="Bpmn view mode"
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: "auto", label: "Auto", title: "Responsive Auto" },
+              { value: "timeline", label: "Steps", title: "Step-List / Timeline" },
+              { value: "canvas", label: "BPMN", title: "BPMN 2.0 Canvas" },
+              { value: "yaml", label: "YAML", title: "YAML Source" },
+            ]}
+          />
 
           <button
             type="button"
             onClick={handleTriggerPipeline}
-            className="min-h-[44px] min-w-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow transition"
+            className="w-full sm:w-auto min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow transition"
           >
             Run Pipeline
           </button>
         </div>
-      </div>
+      </SurfaceCard>
 
       {statusMsg && (
         <div className="px-4 py-2.5 rounded-lg bg-indigo-950/60 border border-indigo-500/40 text-xs text-indigo-200">

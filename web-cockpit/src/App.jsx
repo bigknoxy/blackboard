@@ -1,15 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, WS_URL } from "./api";
 import BlackboardFeed from "./components/BlackboardFeed";
-import BpmnEditor from "./components/BpmnEditor";
+import WorkflowsPanel from "./components/WorkflowsPanel";
+import SystemPanel from "./components/SystemPanel";
+import LiveActivityDrawer from "./components/LiveActivityDrawer";
 import HITLGates from "./components/HITLGates";
 import ConciergeChat from "./components/ConciergeChat";
 import CockpitHome from "./components/CockpitHome";
-import AgentManager from "./components/AgentManager";
-import ToolsRegistry from "./components/ToolsRegistry";
-import UserGuide from "./components/UserGuide";
 import BacklogModal from "./components/BacklogModal";
-import DreamingProposals from "./components/DreamingProposals";
 
 export default function App() {
   const getInitialPanel = (fallback) => {
@@ -268,7 +266,7 @@ export default function App() {
 
       </header>
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 pb-32 pb-28 lg:pb-6">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 pb-28 lg:pb-8">
         {/* DESKTOP */}
         <div className="hidden lg:block">
           {desktopTab === "chat" && (
@@ -319,51 +317,18 @@ export default function App() {
           )}
 
           {desktopTab === "workflows" && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 flex flex-wrap items-center gap-3">
-                <select
-                  aria-label="Select Workflow"
-                  data-testid="workflow-tab-selector"
-                  value={selectedWorkflowId}
-                  onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                  className="min-h-[44px] bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-                >
-                  {workflows.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({w.id})
-                    </option>
-                  ))}
-                </select>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 text-xs font-semibold">
-                  {currentWorkflow?.state_graph?.nodes?.length || 0} nodes
-                </span>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs">
-                  Preflight: Ready
-                </span>
-                <button
-                  type="button"
-                  onClick={() => api.triggerWorkflowRun && api.triggerWorkflowRun(currentWorkflow?.id || selectedWorkflowId, "")}
-                  className="min-h-[44px] px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold"
-                >
-                  Run
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHomePrefillPrompt("Create a new workflow that...");
-                    setDesktopTab("chat");
-                  }}
-                  className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-semibold"
-                >
-                  + New Workflow
-                </button>
-              </div>
-              <BpmnEditor
-                workflow={currentWorkflow}
-                onWorkflowUpdated={refreshAll}
-                onWorkflowTriggered={refreshAll}
-              />
-            </div>
+            <WorkflowsPanel
+              workflows={workflows}
+              selectedWorkflowId={selectedWorkflowId}
+              onSelectWorkflow={setSelectedWorkflowId}
+              currentWorkflow={currentWorkflow}
+              onWorkflowUpdated={refreshAll}
+              onWorkflowTriggered={refreshAll}
+              onNewWorkflow={() => {
+                setHomePrefillPrompt("Create a new workflow that...");
+                setDesktopTab("chat");
+              }}
+            />
           )}
 
           {desktopTab === "board" && (
@@ -386,36 +351,14 @@ export default function App() {
           )}
 
           {desktopTab === "system" && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
-                {[
-                  ["agents", "Agents"],
-                  ["tools", "Tools"],
-                  ["dreaming", "Dreaming Proposals"],
-                  ["guide", "User Guide"],
-                ].map(([id, label]) => (
-                  <button
-                    key={id}
-                    onClick={() => openSystemSubtab(id)}
-                    className={`min-h-[40px] px-3 py-1.5 rounded-lg text-sm font-semibold transition ${
-                      systemSubtab === id
-                        ? "bg-indigo-600 text-white"
-                        : "text-slate-300 hover:text-white hover:bg-slate-800"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {systemSubtab === "agents" && (
-                <AgentManager agents={agents} tools={tools} onAgentUpdated={refreshAll} />
-              )}
-              {systemSubtab === "tools" && (
-                <ToolsRegistry tools={tools} agents={agents} onToolUpdated={refreshAll} />
-              )}
-              {systemSubtab === "dreaming" && <DreamingProposals />}
-              {systemSubtab === "guide" && <UserGuide />}
-            </div>
+            <SystemPanel
+              systemSubtab={systemSubtab}
+              onSubtabChange={setSystemSubtab}
+              agents={agents}
+              tools={tools}
+              onAgentUpdated={refreshAll}
+              onToolUpdated={refreshAll}
+            />
           )}
         </div>
 
@@ -448,46 +391,21 @@ export default function App() {
             </div>
           )}
           {mobilePanel === "workflows" && (
-            <div className="space-y-3">
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="Select Workflow"
-                  value={selectedWorkflowId}
-                  onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                  className="min-h-[44px] bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-                >
-                  {workflows.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({w.id})
-                    </option>
-                  ))}
-                </select>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 text-xs font-semibold">
-                  {currentWorkflow?.state_graph?.nodes?.length || 0} nodes
-                </span>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs">
-                  Preflight: Ready
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHomePrefillPrompt("Create a new workflow that...");
-                    setMobilePanel("chat");
-                  }}
-                  className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-semibold"
-                >
-                  + New Workflow
-                </button>
-              </div>
-              <BpmnEditor
-                workflow={currentWorkflow}
-                onWorkflowUpdated={refreshAll}
-                onWorkflowTriggered={() => {
-                  refreshAll();
-                  setMobilePanel("board");
-                }}
-              />
-            </div>
+            <WorkflowsPanel
+              workflows={workflows}
+              selectedWorkflowId={selectedWorkflowId}
+              onSelectWorkflow={setSelectedWorkflowId}
+              currentWorkflow={currentWorkflow}
+              onWorkflowUpdated={refreshAll}
+              onWorkflowTriggered={() => {
+                refreshAll();
+                setMobilePanel("board");
+              }}
+              onNewWorkflow={() => {
+                setHomePrefillPrompt("Create a new workflow that...");
+                setMobilePanel("chat");
+              }}
+            />
           )}
           {mobilePanel === "board" && (
             <BlackboardFeed
@@ -507,37 +425,14 @@ export default function App() {
             />
           )}
           {mobilePanel === "system" && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap gap-2">
-                {[
-                  ["agents", "Agents"],
-                  ["tools", "Tools"],
-                  ["dreaming", "Dreaming"],
-                  ["guide", "Guide"],
-                ].map(([id, label]) => (
-                  <button
-                    key={id}
-                    data-testid={`system-subtab-${id}`}
-                    onClick={() => setSystemSubtab(id)}
-                    className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      systemSubtab === id
-                        ? "bg-indigo-600 text-white"
-                        : "text-slate-300 hover:text-white bg-slate-900 border border-slate-800"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {systemSubtab === "agents" && (
-                <AgentManager agents={agents} tools={tools} onAgentUpdated={refreshAll} />
-              )}
-              {systemSubtab === "tools" && (
-                <ToolsRegistry tools={tools} agents={agents} onToolUpdated={refreshAll} />
-              )}
-              {systemSubtab === "dreaming" && <DreamingProposals />}
-              {systemSubtab === "guide" && <UserGuide />}
-            </div>
+            <SystemPanel
+              systemSubtab={systemSubtab}
+              onSubtabChange={setSystemSubtab}
+              agents={agents}
+              tools={tools}
+              onAgentUpdated={refreshAll}
+              onToolUpdated={refreshAll}
+            />
           )}
         </div>
       </main>
@@ -588,22 +483,11 @@ export default function App() {
         <button data-testid="more-item-guide" onClick={() => { setSystemSubtab("guide"); setMobilePanel("system"); }} />
       </div>
 
-      {liveDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <div className="bg-slate-950/70 flex-1" onClick={() => setLiveDrawerOpen(false)} />
-          <div className="w-full max-w-md bg-slate-900 border-l border-slate-800 p-4 overflow-y-auto">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-bold text-white">Live Activity</h3>
-              <button onClick={() => setLiveDrawerOpen(false)} className="min-h-[36px] min-w-[36px]">✕</button>
-            </div>
-            <ul className="space-y-2 text-xs text-slate-300">
-              {liveEvents.map((e, i) => (
-                <li key={i} className="font-mono">{e.event} {e.agent_id ? `@${e.agent_id}` : ""}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
+      <LiveActivityDrawer
+        open={liveDrawerOpen}
+        onClose={() => setLiveDrawerOpen(false)}
+        liveEvents={liveEvents}
+      />
 
       <BacklogModal
         isOpen={backlogOpen}
