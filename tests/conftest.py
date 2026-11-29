@@ -175,7 +175,7 @@ async def db_session():
 
     db_url = os.getenv(
         "DATABASE_URL",
-        "postgresql+asyncpg://blackboard:blackboard_secret@postgres:5432/blackboard_db",
+        "postgresql+asyncpg://blackboard:blackboard_secret@localhost:15432/blackboard_test_db",
     )
     test_engine = create_async_engine(db_url, poolclass=NullPool)
     async with test_engine.begin() as conn:
